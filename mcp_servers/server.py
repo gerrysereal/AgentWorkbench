@@ -511,15 +511,15 @@ async def read_repo_file(repo_url: str, file_path: str, start_line: int = 1, end
 
 
 @devsecops_sandbox_mcp.tool()
-async def audit_web_target(target_url: str) -> str:
-    """Audit keamanan endpoint website publik (anti-SSRF): TLS, security headers, cookies, CORS, sensitive paths, form & JS API surface."""
-    return await audit_web_target_async(target_url)
+async def audit_web_target(target_url: str, auth_header: str = "") -> str:
+    """Audit keamanan endpoint website publik (anti-SSRF): TLS, CSP parser, security headers, cookies, CORS, sensitive paths, 10 JS chunks & auto-probe API routes. Opsional auth_header (mis. 'Authorization: Bearer ...' atau 'Cookie: ...')."""
+    return await audit_web_target_async(target_url, auth_header=auth_header)
 
 
 @devsecops_sandbox_mcp.tool()
-async def probe_web_endpoint(target_url: str, method: str = "GET", checks: str = "methods,cors,reflection,headers") -> str:
+async def probe_web_endpoint(target_url: str, method: str = "GET", checks: str = "methods,cors,reflection,headers", auth_header: str = "") -> str:
     """Uji aktif ringan dan non-destruktif pada endpoint publik tertentu (HTTP methods, CORS, header/cache, input reflection & error disclosure)."""
-    return await probe_web_endpoint_async(target_url, method=method, checks=checks)
+    return await probe_web_endpoint_async(target_url, method=method, checks=checks, auth_header=auth_header)
 
 
 @devsecops_sandbox_mcp.tool()

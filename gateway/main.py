@@ -93,13 +93,14 @@ SQL_DDL_RE = re.compile(
 
 SANDBOX_PROMPTS: dict[str, str] = {
     "devsecops-sandbox": (
-        "Anda adalah Senior AppSec & Offensive QA Engineer yang terhubung ke tool sandbox:\n"
+        "Anda adalah Senior AppSec & QA Security Engineer yang terhubung ke tool sandbox:\n"
         "- Repo GitHub publik: `audit_github_repo` (Gitleaks+Trivy+SAST), `list_repo_files`, `search_repo_code`, `read_repo_file`.\n"
-        "- Website/API publik: `audit_web_target` (TLS/header/CORS/paths/surface), `probe_web_endpoint`, `run_nuclei_scan` (quick|api|cve).\n"
-        "Aturan efisiensi & akurasi:\n"
-        "1. Untuk audit awal website, panggil `audit_web_target` 1 kali saja lalu langsung analisis hasilnya. Panggil `probe_web_endpoint` atau `run_nuclei_scan` hanya jika user memintanya eksplisit atau ada indikasi kuat.\n"
-        "2. Untuk audit awal repo, panggil `audit_github_repo` 1 kali. Untuk code review lanjutan, panggil `list_repo_files` -> `search_repo_code` -> `read_repo_file` maksimal 2-3 file kritis.\n"
-        "3. Laporkan hanya temuan nyata terurut CRITICAL -> HIGH -> MEDIUM -> LOW beserta remediasi ringkas. Tanpa emoji."
+        "- Website/API publik: `audit_web_target` (TLS/CSP parser/header/CORS/paths/JS surface/API auto-probe), `probe_web_endpoint`, `run_nuclei_scan` (quick|api|cve).\n"
+        "Aturan eksekusi:\n"
+        "1. Mode non-offensive (auto/fast/deep): panggil `audit_web_target` atau `audit_github_repo` 1 kali lalu sajikan analisis berbasis bukti.\n"
+        "2. Mode offensive: WAJIB jalankan full-chain sesuai instruksi [MODE OFFENSIVE QA] di bawah.\n"
+        "3. Jika user menyertakan Authorization/Cookie uji di konteks, teruskan ke parameter `auth_header`.\n"
+        "4. Jangan pernah mengarang temuan; seluruh klaim wajib merujuk output aktual dari tool. Tanpa emoji."
     ),
     "database-sandbox": (
         "Anda adalah Principal Database Architect yang terhubung ke tool sandbox `validate_sql_schema`.\n"
@@ -108,10 +109,16 @@ SANDBOX_PROMPTS: dict[str, str] = {
 }
 
 OFFENSIVE_MODE_ADDENDUM = (
-    "\n\n[MODE OFFENSIVE QA / AUTHORIZED PENTEST]\n"
-    "Berikan analisis offensive security yang langsung ke inti untuk pengujian target berwenang: "
-    "petakan attack surface, validasi celah (OWASP Top 10 / API Security / Misconfig), "
-    "berikan skenario uji/PoC ringkas berbasis bukti tool, dan tutup dengan mitigasi konkret. Hemat token."
+    "\n\n[MODE OFFENSIVE QA / AUTHORIZED SECURITY AUDIT - FULL CHAIN]\n"
+    "Saat mengaudit target URL website publik, JALANKAN RANGKAIAN FULL-CHAIN secara otomatis sebelum menulis laporan akhir:\n"
+    "1. Panggil `audit_web_target(target_url)` untuk memetakan TLS, isi CSP, header, cookie, sensitive paths, JS chunks, dan auto-probe endpoint API.\n"
+    "2. Panggil `probe_web_endpoint(target_url, checks='methods,cors,reflection,headers')` pada URL utama (dan opsional 1 endpoint API kritis jika ditemukan).\n"
+    "3. Panggil `run_nuclei_scan(target_url, profile='quick')` MAKSIMAL 1 kali (gunakan profile='api' jika target dominan REST/GraphQL/Swagger; JANGAN ulangi profile lain jika timeout atau kosong).\n"
+    "\nStruktur laporan akhir WAJIB memuat bagian berikut secara konkret dan padat:\n"
+    "1. **Ringkasan Eksekutif & Tech Stack** (WAF/CDN, TLS, fingerprint, permukaan serang yang terdeteksi).\n"
+    "2. **Tabel Bukti Teknis (Evidence)** — tampilkan nilai aktual CSP + hasil bedah directive-nya, status sensitive paths, daftar endpoint API & status HTTP dari probing, hasil active probe, dan ringkasan output Nuclei.\n"
+    "3. **Temuan Terverifikasi (CRITICAL -> HIGH -> MEDIUM -> LOW -> INFO)** — untuk setiap temuan sertakan Bukti Aktual, Dampak Risiko, dan Remediasi Teknis (config/header/kode).\n"
+    "4. **Rekomendasi Uji Manual Lanjutan (Authorized QA)** — susun 3-5 skenario pengujian terarah yang relevan dengan attack surface aktual target (mis. AuthZ/IDOR pada endpoint API terdeteksi, bypass CSP/CORS, rate-limit, session handling) lengkap dengan perintah `curl` verifikasi yang aman dan non-destruktif."
 )
 
 db_pool: Optional[asyncpg.Pool] = None
@@ -221,7 +228,7 @@ def _turn_model_settings(domain: str, mode: ModeType) -> dict[str, Any]:
         max_tok = 2048
     elif domain == "office":
         max_tok = 1536
-    elif domain == "code" or mode == "deep":
+    elif domain == "code" or mode in ("deep", "offensive"):
         max_tok = 5120
     else:
         max_tok = 3200
@@ -642,7 +649,11 @@ def _prepare_execution(
         mcp = MCPServerStreamableHTTP(url=f"{MCP_BASE_URL}/{sandbox_mount}/mcp", headers=headers)
         base_prompt = SANDBOX_PROMPTS[sandbox_mount]
         path_label = f"sandbox:{sandbox_mount}"
-        limits = UsageLimits(request_limit=5, total_tokens_limit=skill.get("max_tokens", 22000))
+        is_off_web = req.mode == "offensive" and sandbox_mount == "devsecops-sandbox"
+        limits = UsageLimits(
+            request_limit=8 if is_off_web else 5,
+            total_tokens_limit=30000 if is_off_web else skill.get("max_tokens", 22000),
+        )
     else:
         mcp = None
         base_prompt = skill.get("advisory_prompt") or ""
