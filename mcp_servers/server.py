@@ -1,0 +1,560 @@
+import asyncio
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import time
+import urllib.parse
+from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
+from typing import Optional
+
+import asyncpg
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from mcp.server.fastmcp import FastMCP
+import inspect
+try:
+    from mcp.server.transport_security import TransportSecuritySettings
+except ImportError:
+    TransportSecuritySettings = None
+
+
+def _make_mcp(name: str) -> FastMCP:
+    if TransportSecuritySettings is not None and "transport_security" in inspect.signature(FastMCP.__init__).parameters:
+        return FastMCP(
+            name,
+            transport_security=TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=["127.0.0.1:*", "localhost:*", "mcp-hub:*", "mcp-hub", "agent-mcp-hub:*", "agent-mcp-hub"],
+                allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://mcp-hub:*"],
+            ),
+        )
+    return FastMCP(name)
+from fastembed import TextEmbedding
+
+from db_policy import validate_ddl_proposal
+from devsecops import run_full_audit, run_gitleaks, run_sast_patterns, run_trivy
+from web_scanner import audit_web_target_async, probe_web_endpoint_async, run_nuclei_scan_async
+
+MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DATABASE_RO_URL = os.getenv("DATABASE_RO_URL", "").strip()
+WORKSPACE_ROOT = Path(os.getenv("WORKSPACE_ROOT", "/workspace"))
+EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL", "intfloat/multilingual-e5-small")
+
+rag_pool: Optional[asyncpg.Pool] = None
+ro_pool: Optional[asyncpg.Pool] = None
+embedder: Optional[TextEmbedding] = None
+rag_db_ready = False
+db_ro_ready = False
+
+
+def _format_dsn(raw: str) -> str:
+    if not raw:
+        return raw
+    return raw.replace("postgresql+asyncpg://", "postgresql://")
+
+
+async def _init_pools_and_model() -> None:
+    global rag_pool, ro_pool, embedder, rag_db_ready, db_ro_ready
+    try:
+        def _load_embedder():
+            for name in (EMBEDDING_MODEL_NAME, "intfloat/multilingual-e5-small", "BAAI/bge-small-en-v1.5"):
+                try:
+                    return TextEmbedding(model_name=name)
+                except Exception:
+                    continue
+            return TextEmbedding()
+        embedder = await asyncio.to_thread(_load_embedder)
+    except Exception as e:
+        print(f"Gagal memuat embedding model: {e}")
+
+    if DATABASE_URL:
+        try:
+            rag_pool = await asyncpg.create_pool(dsn=_format_dsn(DATABASE_URL), min_size=1, max_size=4)
+            async with rag_pool.acquire() as conn:
+                await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                await conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS knowledge_documents (
+                        id BIGSERIAL PRIMARY KEY,
+                        owner_id TEXT NOT NULL DEFAULT 'global',
+                        source TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        category TEXT NOT NULL DEFAULT 'general',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                await conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS knowledge_chunks (
+                        id BIGSERIAL PRIMARY KEY,
+                        document_id BIGINT NOT NULL REFERENCES knowledge_documents(id) ON DELETE CASCADE,
+                        chunk_index INT NOT NULL,
+                        content TEXT NOT NULL,
+                        embedding vector(384)
+                    )
+                    """
+                )
+            rag_db_ready = True
+        except Exception as e:
+            rag_db_ready = False
+            print(f"Gagal inisialisasi RAG PostgreSQL: {e}")
+
+    if DATABASE_RO_URL:
+        try:
+            ro_pool = await asyncpg.create_pool(dsn=_format_dsn(DATABASE_RO_URL), min_size=1, max_size=3)
+            async with ro_pool.acquire() as conn:
+                await conn.fetchval("SELECT 1")
+            db_ro_ready = True
+        except Exception:
+            db_ro_ready = False
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await _init_pools_and_model()
+    async with AsyncExitStack() as stack:
+        for mcp_srv in MCP_SERVERS:
+            await stack.enter_async_context(mcp_srv.session_manager.run())
+        try:
+            yield
+        finally:
+            if rag_pool:
+                await rag_pool.close()
+            if ro_pool:
+                await ro_pool.close()
+
+
+app = FastAPI(title="Agent MCP Hub", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    if MCP_AUTH_TOKEN:
+        auth = request.headers.get("authorization", "")
+        if auth != f"Bearer {MCP_AUTH_TOKEN}":
+            return JSONResponse({"detail": "Unauthorized MCP hub token"}, status_code=401)
+    return await call_next(request)
+
+
+@app.get("/health")
+async def health():
+    dim = getattr(embedder, 'embedding_size', 384) if embedder else 384
+    return {
+        "status": "ok",
+        "rag_db_ready": rag_db_ready,
+        "db_ro_ready": db_ro_ready,
+        "embedding_model": EMBEDDING_MODEL_NAME,
+        "embedding_dim": dim,
+    }
+
+
+@app.post("/internal/embed")
+async def internal_embed(request: Request):
+    body = await request.json()
+    texts = body.get("texts") or []
+    if not texts or not embedder:
+        return {"vectors": []}
+    vecs = await asyncio.to_thread(lambda: [v.tolist() for v in embedder.embed(texts)])
+    return {"vectors": vecs}
+
+
+# --- Host-Bound MCP Servers ---
+infra_mcp = _make_mcp("infra-mcp")
+devsecops_mcp = _make_mcp("devsecops-mcp")
+database_mcp = _make_mcp("database-mcp")
+database_meta_mcp = _make_mcp("database-meta-mcp")
+code_mcp = _make_mcp("code-mcp")
+office_mcp = _make_mcp("office-mcp")
+
+
+def _docker_api_base() -> str:
+    raw = os.getenv("DOCKER_HOST", "tcp://docker-proxy:2375").strip()
+    return raw.replace("tcp://", "http://").rstrip("/")
+
+
+@infra_mcp.tool()
+async def list_containers(all_containers: bool = True) -> str:
+    """Daftar container Docker pada host melalui docker-proxy."""
+    url = f"{_docker_api_base()}/containers/json?all={'1' if all_containers else '0'}"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            items = resp.json()
+        lines = []
+        for c in items:
+            cid = str(c.get("Id", ""))[:12]
+            name = (c.get("Names") or [""])[0].lstrip("/")
+            lines.append(f"{cid}\t{name}\t{c.get('Image', '')}\t{c.get('Status', '')}")
+        return "\n".join(lines) or "Tidak ada container."
+    except Exception as e:
+        return f"Gagal query docker-proxy: {e}"
+
+
+@infra_mcp.tool()
+async def get_container_logs(container_name: str, tail: int = 80) -> str:
+    """Ambil tail log container tertentu secara aman."""
+    safe_tail = max(10, min(tail, 200))
+    safe_name = urllib.parse.quote(container_name.strip(), safe="")
+    url = f"{_docker_api_base()}/containers/{safe_name}/logs?stdout=1&stderr=1&tail={safe_tail}"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            cleaned = re.sub(r"[\x00-\x08\x0b-\x1f]", "", resp.text)
+        return cleaned.strip()[:4000] or "(log kosong)"
+    except Exception as e:
+        return f"Gagal mengambil log `{container_name}`: {e}"
+
+
+@devsecops_mcp.tool()
+async def run_security_audit(subpath: str = ".") -> str:
+    """Jalankan audit keamanan gabungan (Gitleaks + Trivy + SAST) pada /workspace."""
+    return await run_full_audit(subpath=subpath, workspace_root_str=str(WORKSPACE_ROOT))
+
+
+@database_mcp.tool()
+async def db_health_overview() -> str:
+    """Ringkasan koneksi & ukuran database PostgreSQL."""
+    if not ro_pool:
+        return "Read-only DB pool tidak tersedia."
+    async with ro_pool.acquire() as conn:
+        ver = await conn.fetchval("SELECT version()")
+        size = await conn.fetchval("SELECT pg_size_pretty(pg_database_size(current_database()))")
+        conns = await conn.fetchval("SELECT count(*) FROM pg_stat_activity")
+    return f"Size={size}, ActiveConnections={conns}, Version={str(ver).split(',')[0]}"
+
+
+@database_meta_mcp.tool()
+async def inspect_catalog_metadata(schema_name: str = "public") -> str:
+    """Inspeksi metadata tabel & kolom pada schema tertentu."""
+    if not ro_pool:
+        return "Read-only DB pool tidak tersedia."
+    async with ro_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT table_name, column_name, data_type
+            FROM information_schema.columns
+            WHERE table_schema = $1
+            ORDER BY table_name, ordinal_position
+            LIMIT 120
+            """,
+            schema_name,
+        )
+    return "\n".join(f"{r['table_name']}.{r['column_name']} ({r['data_type']})" for r in rows) or "Tidak ada tabel."
+
+
+@code_mcp.tool()
+async def list_workspace_files(subdir: str = ".") -> str:
+    """Daftar file di /workspace."""
+    target = (WORKSPACE_ROOT / subdir.lstrip("/")).resolve()
+    if not str(target).startswith(str(WORKSPACE_ROOT.resolve())) or not target.exists():
+        return "Path tidak valid."
+    files = [str(p.relative_to(WORKSPACE_ROOT)) for p in sorted(target.rglob("*")) if p.is_file()][:120]
+    return "\n".join(files) or "(kosong)"
+
+
+@office_mcp.tool()
+async def search_knowledge_base(query: str, owner_id: str = "global", top_k: int = 4) -> str:
+    """Cari potongan dokumen knowledge base milik user & global."""
+    if not rag_pool or not embedder:
+        return "RAG pool belum siap."
+    vec = (await asyncio.to_thread(lambda: [v.tolist() for v in embedder.embed([query])]))[0]
+    q_vec = "[" + ",".join(f"{v:.6f}" for v in vec) + "]"
+    async with rag_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT d.source, d.title, c.content
+            FROM knowledge_chunks c
+            JOIN knowledge_documents d ON d.id = c.document_id
+            WHERE d.owner_id IN ('global', $1)
+            ORDER BY c.embedding <=> $2::vector
+            LIMIT $3
+            """,
+            owner_id,
+            q_vec,
+            max(1, min(top_k, 8)),
+        )
+    if not rows:
+        return "Tidak ada dokumen relevan."
+    return "\n\n".join(f"Sumber: {r['source']} ({r['title']})\n{r['content']}" for r in rows)
+
+
+# --- Sandbox MCP untuk Semua User (TTL Repo Cache + Code Audit + Web Prober + Nuclei) ---
+devsecops_sandbox_mcp = _make_mcp("devsecops-sandbox-mcp")
+database_sandbox_mcp = _make_mcp("database-sandbox-mcp")
+
+GITHUB_REPO_RE = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
+REPO_CACHE_ROOT = Path("/tmp/sbx-repo-cache")
+REPO_CACHE_TTL_SEC = 1200
+REPO_CACHE_MAX_ITEMS = 5
+
+SKIP_DIRS = {
+    ".git", "node_modules", "dist", "build", ".next", ".nuxt",
+    "vendor", "__pycache__", ".venv", "venv", "coverage", ".cache",
+}
+SKIP_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp",
+    ".mp4", ".mov", ".avi", ".mp3", ".wav", ".pdf", ".zip", ".tar",
+    ".gz", ".7z", ".woff", ".woff2", ".ttf", ".eot", ".otf", ".map",
+}
+
+
+def _prune_repo_cache() -> None:
+    if not REPO_CACHE_ROOT.exists():
+        return
+    now = time.time()
+    entries: list[tuple[float, Path]] = []
+    for child in REPO_CACHE_ROOT.iterdir():
+        if not child.is_dir():
+            continue
+        mtime = child.stat().st_mtime
+        if now - mtime > REPO_CACHE_TTL_SEC:
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            entries.append((mtime, child))
+    entries.sort(key=lambda x: x[0], reverse=True)
+    for _, stale_dir in entries[REPO_CACHE_MAX_ITEMS:]:
+        shutil.rmtree(stale_dir, ignore_errors=True)
+
+
+def _safe_extract_tar(tar: tarfile.TarFile, dest_dir: Path) -> int:
+    dest_resolved = dest_dir.resolve()
+    extracted_count = 0
+    for member in tar.getmembers():
+        if member.issym() or member.islnk():
+            continue
+        parts = Path(member.name).parts
+        if any(part in SKIP_DIRS for part in parts):
+            continue
+        if member.isfile():
+            lower_name = member.name.lower()
+            if any(lower_name.endswith(ext) for ext in SKIP_EXTS):
+                continue
+            if lower_name.endswith((".min.js", ".min.css")) or member.size > 3 * 1024 * 1024:
+                continue
+        target_path = (dest_resolved / member.name).resolve()
+        if not str(target_path).startswith(str(dest_resolved) + "/") and target_path != dest_resolved:
+            raise ValueError("Archive path traversal terdeteksi.")
+        tar.extract(member, path=dest_resolved)
+        extracted_count += 1
+        if extracted_count >= 5000:
+            break
+    return extracted_count
+
+
+def _resolve_repo_root(src_dir: Path) -> Path:
+    children = [c for c in src_dir.iterdir() if c.is_dir()]
+    return children[0] if len(children) == 1 else src_dir
+
+
+async def _ensure_cached_repo(repo_url: str, ref: str = "HEAD") -> tuple[Optional[Path], str, str, Optional[str]]:
+    clean_url = repo_url.strip()
+    m = GITHUB_REPO_RE.match(clean_url)
+    if not m:
+        return None, "", "", "URL tidak valid. Gunakan format `https://github.com/<owner>/<repo>`."
+    owner, repo = m.group(1), m.group(2)
+    clean_ref = re.sub(r"[^A-Za-z0-9._/-]", "", (ref or "HEAD").strip())[:64] or "HEAD"
+    if ".." in clean_ref or clean_ref.startswith("/"):
+        return None, owner, repo, "Ref/branch tidak valid."
+
+    _prune_repo_cache()
+    REPO_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+    cache_key = hashlib.sha256(f"{owner.lower()}/{repo.lower()}@{clean_ref}".encode()).hexdigest()[:16]
+    cache_dir = REPO_CACHE_ROOT / cache_key
+    src_dir = cache_dir / "src"
+    ready_flag = cache_dir / ".ready"
+
+    if ready_flag.exists() and src_dir.exists():
+        cache_dir.touch()
+        return _resolve_repo_root(src_dir), owner, repo, None
+
+    shutil.rmtree(cache_dir, ignore_errors=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tar_path = cache_dir / "repo.tar.gz"
+    src_dir.mkdir(parents=True, exist_ok=True)
+
+    tarball_url = f"https://codeload.github.com/{owner}/{repo}/tar.gz/{urllib.parse.quote(clean_ref, safe='/')}"
+    try:
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=False) as client:
+            async with client.stream("GET", tarball_url) as resp:
+                if resp.status_code == 404:
+                    shutil.rmtree(cache_dir, ignore_errors=True)
+                    return None, owner, repo, f"Repository atau ref `{owner}/{repo}@{clean_ref}` tidak ditemukan atau private."
+                if resp.status_code != 200:
+                    shutil.rmtree(cache_dir, ignore_errors=True)
+                    return None, owner, repo, f"Gagal mengunduh arsip repository (HTTP {resp.status_code})."
+
+                total_read = 0
+                with tar_path.open("wb") as f_out:
+                    async for chunk in resp.aiter_bytes(chunk_size=65536):
+                        total_read += len(chunk)
+                        if total_read > MAX_ARCHIVE_BYTES:
+                            shutil.rmtree(cache_dir, ignore_errors=True)
+                            return None, owner, repo, "Ukuran repository melebihi batas aman 100MB."
+                        f_out.write(chunk)
+
+        with tarfile.open(tar_path, "r:gz") as tf:
+            await asyncio.to_thread(_safe_extract_tar, tf, src_dir)
+        tar_path.unlink(missing_ok=True)
+        ready_flag.write_text("ok", encoding="utf-8")
+        return _resolve_repo_root(src_dir), owner, repo, None
+    except Exception as e:
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        return None, owner, repo, f"Error memproses sandbox repo: {e}"
+
+
+@devsecops_sandbox_mcp.tool()
+async def audit_github_repo(repo_url: str, ref: str = "HEAD") -> str:
+    """Audit repo GitHub publik (Gitleaks + Trivy fs + SAST patterns) secara paralel dengan cache 20 menit."""
+    repo_root, owner, repo, err = await _ensure_cached_repo(repo_url, ref)
+    if err or not repo_root:
+        return err or "Gagal menyiapkan repo."
+
+    gl, tv, sast = await asyncio.gather(
+        run_gitleaks(repo_root, repo_root),
+        run_trivy(repo_root, repo_root),
+        run_sast_patterns(repo_root, repo_root),
+    )
+    return (
+        f"### Sandbox Audit: `{owner}/{repo}` (ref: `{ref}`)\n\n"
+        f"#### 1. Gitleaks Secret Scan\n```text\n{gl[:2200]}\n```\n\n"
+        f"#### 2. Trivy Filesystem Scan\n```text\n{tv[:3500]}\n```\n\n"
+        f"#### 3. SAST Pattern Scan\n{sast[:2500]}"
+    )
+
+
+@devsecops_sandbox_mcp.tool()
+async def list_repo_files(repo_url: str, subdir: str = "", max_files: int = 80) -> str:
+    """Daftar file kode dalam repo GitHub publik (cache sandbox) untuk pemetaan analisis kode."""
+    repo_root, owner, repo, err = await _ensure_cached_repo(repo_url)
+    if err or not repo_root:
+        return err or "Gagal menyiapkan repo."
+
+    base = (repo_root / subdir.lstrip("/")).resolve()
+    if not str(base).startswith(str(repo_root.resolve())) or not base.exists():
+        return "Subdirektori tidak valid atau tidak ditemukan."
+
+    cap = max(10, min(max_files, 120))
+    files: list[str] = []
+    for f in sorted(base.rglob("*")):
+        if f.is_file():
+            files.append(str(f.relative_to(repo_root)))
+            if len(files) >= cap:
+                break
+    return f"Repo `{owner}/{repo}` ({len(files)} file ditampilkan):\n" + "\n".join(files)
+
+
+@devsecops_sandbox_mcp.tool()
+async def search_repo_code(repo_url: str, pattern: str, max_matches: int = 25) -> str:
+    """Cari pola kode/celah (regex) di seluruh source code repo GitHub publik secara hemat token."""
+    repo_root, owner, repo, err = await _ensure_cached_repo(repo_url)
+    if err or not repo_root:
+        return err or "Gagal menyiapkan repo."
+
+    try:
+        rx = re.compile(pattern, re.IGNORECASE)
+    except re.error as e:
+        return f"Regex tidak valid: {e}"
+
+    cap = max(5, min(max_matches, 40))
+
+    def _search_sync() -> list[str]:
+        hits: list[str] = []
+        for f in sorted(repo_root.rglob("*")):
+            if not f.is_file() or f.stat().st_size > 512_000:
+                continue
+            try:
+                text = f.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+            rel = str(f.relative_to(repo_root))
+            for idx, line in enumerate(text.splitlines(), start=1):
+                if rx.search(line):
+                    hits.append(f"{rel}:{idx}: {line.strip()[:140]}")
+                    if len(hits) >= cap:
+                        return hits
+        return hits
+
+    hits = await asyncio.to_thread(_search_sync)
+    if not hits:
+        return f"Tidak ditemukan kecocokan untuk `{pattern}` di `{owner}/{repo}`."
+    return f"Hasil pencarian `{pattern}` di `{owner}/{repo}` ({len(hits)} match):\n" + "\n".join(hits)
+
+
+@devsecops_sandbox_mcp.tool()
+async def read_repo_file(repo_url: str, file_path: str, start_line: int = 1, end_line: int = 120) -> str:
+    """Baca potongan baris tertentu (maks. 150 baris) dari file di repo GitHub publik untuk code review keamanan."""
+    repo_root, _, _, err = await _ensure_cached_repo(repo_url)
+    if err or not repo_root:
+        return err or "Gagal menyiapkan repo."
+
+    target = (repo_root / file_path.lstrip("/")).resolve()
+    if not str(target).startswith(str(repo_root.resolve())) or not target.is_file():
+        return f"File `{file_path}` tidak ditemukan."
+
+    s_line = max(1, start_line)
+    e_line = min(s_line + 149, max(s_line, end_line))
+    lines = target.read_text(encoding="utf-8", errors="ignore").splitlines()
+    selected = [f"{i}: {lines[i - 1]}" for i in range(s_line, min(e_line, len(lines)) + 1)]
+    return f"### `{file_path}` (baris {s_line}-{min(e_line, len(lines))} dari {len(lines)})\n```\n" + "\n".join(selected) + "\n```"
+
+
+@devsecops_sandbox_mcp.tool()
+async def audit_web_target(target_url: str) -> str:
+    """Audit keamanan endpoint website publik (anti-SSRF): TLS, security headers, cookies, CORS, sensitive paths, form & JS API surface."""
+    return await audit_web_target_async(target_url)
+
+
+@devsecops_sandbox_mcp.tool()
+async def probe_web_endpoint(target_url: str, method: str = "GET", checks: str = "methods,cors,reflection,headers") -> str:
+    """Uji aktif ringan dan non-destruktif pada endpoint publik tertentu (HTTP methods, CORS, header/cache, input reflection & error disclosure)."""
+    return await probe_web_endpoint_async(target_url, method=method, checks=checks)
+
+
+@devsecops_sandbox_mcp.tool()
+async def run_nuclei_scan(target_url: str, profile: str = "quick") -> str:
+    """Jalankan ProjectDiscovery Nuclei secara terkurasi & ringan pada target publik. Profile: 'quick', 'api', atau 'cve'."""
+    return await run_nuclei_scan_async(target_url, profile=profile)
+
+
+@database_sandbox_mcp.tool()
+async def validate_sql_schema(sql_text: str) -> str:
+    """Validasi skema DDL / SQL milik pengguna secara aman tanpa menyentuh database produksi."""
+    return validate_ddl_proposal(sql_text)
+
+
+MCP_SERVERS = [
+    infra_mcp,
+    devsecops_mcp,
+    database_mcp,
+    database_meta_mcp,
+    code_mcp,
+    office_mcp,
+    devsecops_sandbox_mcp,
+    database_sandbox_mcp,
+]
+
+sub_apps = {
+    "/infra": infra_mcp.streamable_http_app(),
+    "/devsecops": devsecops_mcp.streamable_http_app(),
+    "/database": database_mcp.streamable_http_app(),
+    "/database-meta": database_meta_mcp.streamable_http_app(),
+    "/code": code_mcp.streamable_http_app(),
+    "/office": office_mcp.streamable_http_app(),
+    "/devsecops-sandbox": devsecops_sandbox_mcp.streamable_http_app(),
+    "/database-sandbox": database_sandbox_mcp.streamable_http_app(),
+}
+
+for mount_path, sub_app in sub_apps.items():
+    app.mount(mount_path, sub_app)

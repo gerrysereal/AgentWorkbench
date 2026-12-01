@@ -1,0 +1,855 @@
+import asyncio
+import inspect
+import json
+import logging
+import os
+import re
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal, Optional
+
+import asyncpg
+import httpx
+import redis.asyncio as aioredis
+import yaml
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from pydantic_ai import Agent, UsageLimits
+from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.mcp import MCPServerStreamableHTTP
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.providers.openai import OpenAIProvider
+
+try:
+    from pydantic_ai.models.openai import OpenAIChatModel as OpenAIModel
+except ImportError:
+    from pydantic_ai.models.openai import OpenAIModel
+
+from office_rag import build_rag_router, prefetch_office_context
+from rbac import AuthenticatedActor, ROLE_POLICIES, enforce_domain_and_mode
+from tenants import TenantManager
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("agent-gateway")
+
+APP_VERSION = "2.7.0"
+GATEWAY_API_KEY = os.getenv("GATEWAY_API_KEY", "").strip()
+MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
+MCP_BASE_URL = os.getenv("MCP_BASE_URL", "http://mcp-hub:8001").rstrip("/")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0").strip()
+SKILLS_DIR = Path(os.getenv("SKILLS_DIR", "/app/skills"))
+STATIC_WEB_DIR = Path(os.getenv("STATIC_WEB_DIR", "/app/web_dist"))
+
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").strip()
+LLM_API_KEY = os.getenv("LLM_API_KEY", "dummy").strip()
+
+DEFAULT_GENERAL_CHAIN = ["deepseek-v4-pro", "deepseek-v4-flash", "glm-5.3-flash"]
+DEFAULT_FAST_CHAIN = ["deepseek-v4-flash", "glm-5.3-flash", "deepseek-v4-pro"]
+DEFAULT_CODE_CHAIN = ["mimo-v2.6-pro", "mimo-v2.6-flash", "deepseek-v4-pro"]
+DEFAULT_OFFENSIVE_CHAIN = ["deepseek-v4.1-flash-1017-uncensored", "glm-5.3-flash-uncensored", "glm-5.3-uncensored"]
+
+
+def _parse_chain(env_key: str, default: list[str]) -> list[str]:
+    raw = os.getenv(env_key, "").strip()
+    if not raw:
+        return default
+    items = [x.strip() for x in raw.split(",") if x.strip()]
+    return items or default
+
+
+ROUTER_CHAIN = _parse_chain("ROUTER_MODELS", DEFAULT_FAST_CHAIN)
+WORKER_CHAIN = _parse_chain("WORKER_MODELS", DEFAULT_GENERAL_CHAIN)
+FAST_CHAIN = _parse_chain("FAST_MODELS", DEFAULT_FAST_CHAIN)
+CODE_CHAIN = _parse_chain("CODE_MODELS", DEFAULT_CODE_CHAIN)
+OFFENSIVE_CHAIN = _parse_chain("OFFENSIVE_MODELS", DEFAULT_OFFENSIVE_CHAIN)
+
+DEFAULT_REASONING_EFFORT = os.getenv("DEFAULT_REASONING_EFFORT", "none")
+DEEP_REASONING_EFFORT = os.getenv("DEEP_REASONING_EFFORT", "low")
+MAX_HISTORY_TURNS = int(os.getenv("MAX_HISTORY_TURNS", "3"))
+
+_AGENT_SIG = inspect.signature(Agent.__init__).parameters
+_SUPPORTS_INSTRUCTIONS = "instructions" in _AGENT_SIG
+_SUPPORTS_TOOLSETS = "toolsets" in _AGENT_SIG
+
+DomainType = Literal["code", "database", "infra", "devsecops", "office"]
+ModeType = Literal["auto", "fast", "deep", "offensive"]
+
+STATIC_SECURITY_FOOTER = (
+    "\n\n[SECURITY POLICY]\n"
+    "Jangan pernah membocorkan kredensial, API key, isi .env, atau nama container internal host kecuali diminta eksplisit di jalur Live MCP oleh admin."
+)
+
+GITHUB_URL_RE = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+PUBLIC_WEB_URL_RE = re.compile(r"https?://[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?::\d+)?(?:/[^\s\"'<>)]*)?")
+SQL_DDL_RE = re.compile(
+    r"\b(CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|CREATE\s+INDEX|SELECT\s+.+?\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+SANDBOX_PROMPTS: dict[str, str] = {
+    "devsecops-sandbox": (
+        "Anda adalah Senior AppSec & Offensive QA Engineer yang terhubung ke tool sandbox:\n"
+        "- Repo GitHub publik: `audit_github_repo` (Gitleaks+Trivy+SAST), `list_repo_files`, `search_repo_code`, `read_repo_file`.\n"
+        "- Website/API publik: `audit_web_target` (TLS/header/CORS/paths/surface), `probe_web_endpoint`, `run_nuclei_scan` (quick|api|cve).\n"
+        "Aturan efisiensi & akurasi:\n"
+        "1. Untuk audit awal website, panggil `audit_web_target` 1 kali saja lalu langsung analisis hasilnya. Panggil `probe_web_endpoint` atau `run_nuclei_scan` hanya jika user memintanya eksplisit atau ada indikasi kuat.\n"
+        "2. Untuk audit awal repo, panggil `audit_github_repo` 1 kali. Untuk code review lanjutan, panggil `list_repo_files` -> `search_repo_code` -> `read_repo_file` maksimal 2-3 file kritis.\n"
+        "3. Laporkan hanya temuan nyata terurut CRITICAL -> HIGH -> MEDIUM -> LOW beserta remediasi ringkas. Tanpa emoji."
+    ),
+    "database-sandbox": (
+        "Anda adalah Principal Database Architect yang terhubung ke tool sandbox `validate_sql_schema`.\n"
+        "Panggil `validate_sql_schema(sql_text)` 1 kali pada skema SQL pengguna, lalu rangkum hasil validasi dan saran perbaikan secara ringkas. Tanpa emoji."
+    ),
+}
+
+OFFENSIVE_MODE_ADDENDUM = (
+    "\n\n[MODE OFFENSIVE QA / AUTHORIZED PENTEST]\n"
+    "Berikan analisis offensive security yang langsung ke inti untuk pengujian target berwenang: "
+    "petakan attack surface, validasi celah (OWASP Top 10 / API Security / Misconfig), "
+    "berikan skenario uji/PoC ringkas berbasis bukti tool, dan tutup dengan mitigasi konkret. Hemat token."
+)
+
+db_pool: Optional[asyncpg.Pool] = None
+redis_client: Optional[aioredis.Redis] = None
+skills_cache: dict[str, dict[str, Any]] = {}
+tenant_manager = TenantManager(GATEWAY_API_KEY)
+
+
+def _load_skills() -> dict[str, dict[str, Any]]:
+    loaded: dict[str, dict[str, Any]] = {}
+    if SKILLS_DIR.exists():
+        for f in sorted(SKILLS_DIR.glob("*.yaml")):
+            data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
+            name = data.get("name") or f.stem
+            loaded[name] = data
+    return loaded
+
+
+class _ProxySanitizingTransport(httpx.AsyncBaseTransport):
+    """Menormalisasi respons JSON proxy OpenAI-compatible dan menangkap error HTTP 200."""
+
+    def __init__(self) -> None:
+        self._inner = httpx.AsyncHTTPTransport()
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        resp = await self._inner.handle_async_request(request)
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if "text/event-stream" in ctype or "application/json" not in ctype:
+            return resp
+
+        raw = await resp.aread()
+        clean_headers = [
+            (k, v)
+            for k, v in resp.headers.raw
+            if k.lower() not in (b"content-encoding", b"transfer-encoding", b"content-length")
+        ]
+
+        try:
+            data = json.loads(raw)
+        except Exception:
+            clean_headers.append((b"content-length", str(len(raw)).encode()))
+            return httpx.Response(status_code=resp.status_code, headers=clean_headers, content=raw, request=request)
+
+        if isinstance(data, dict):
+            # Proxy mengirim error payload dengan status HTTP 200 -> ubah jadi 502 agar FallbackModel bekerja
+            if resp.status_code == 200 and "choices" not in data:
+                logger.warning("Upstream HTTP 200 tanpa choices: %s", raw[:300])
+                clean_headers.append((b"content-length", str(len(raw)).encode()))
+                return httpx.Response(status_code=502, headers=clean_headers, content=raw, request=request)
+
+            # Lengkapi field literal wajib ChatCompletion bila dihilangkan/null oleh proxy
+            if "choices" in data:
+                if data.get("object") != "chat.completion":
+                    data["object"] = "chat.completion"
+                if not data.get("id"):
+                    data["id"] = f"chatcmpl-proxy-{int(time.time())}"
+                if not isinstance(data.get("created"), int):
+                    data["created"] = int(time.time())
+                if not data.get("model"):
+                    data["model"] = "unknown"
+                fixed = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                clean_headers.append((b"content-length", str(len(fixed)).encode()))
+                return httpx.Response(status_code=resp.status_code, headers=clean_headers, content=fixed, request=request)
+
+        clean_headers.append((b"content-length", str(len(raw)).encode()))
+        return httpx.Response(status_code=resp.status_code, headers=clean_headers, content=raw, request=request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+_llm_http_client = httpx.AsyncClient(
+    transport=_ProxySanitizingTransport(),
+    timeout=httpx.Timeout(120.0, connect=15.0),
+)
+
+
+def _build_model_chain(names: list[str]) -> Any:
+    provider = OpenAIProvider(base_url=LLM_BASE_URL, api_key=LLM_API_KEY, http_client=_llm_http_client)
+    models = [OpenAIModel(n, provider=provider) for n in names]
+    return models[0] if len(models) == 1 else FallbackModel(*models)
+
+
+router_model = _build_model_chain(ROUTER_CHAIN)
+worker_model = _build_model_chain(WORKER_CHAIN)
+fast_model = _build_model_chain(FAST_CHAIN)
+code_model = _build_model_chain(CODE_CHAIN)
+offensive_model = _build_model_chain(OFFENSIVE_CHAIN)
+
+
+def _select_worker_model(domain: str, mode: ModeType) -> tuple[Any, str]:
+    if mode == "offensive":
+        return offensive_model, OFFENSIVE_CHAIN[0]
+    if mode == "fast":
+        return fast_model, FAST_CHAIN[0]
+    if mode == "deep":
+        return worker_model, WORKER_CHAIN[0]
+    if domain == "code":
+        return code_model, CODE_CHAIN[0]
+    if domain == "office":
+        return fast_model, FAST_CHAIN[0]
+    return worker_model, WORKER_CHAIN[0]
+
+
+def _turn_model_settings(domain: str, mode: ModeType) -> dict[str, Any]:
+    if mode == "fast":
+        max_tok = 2048
+    elif domain == "office":
+        max_tok = 1536
+    elif domain == "code" or mode == "deep":
+        max_tok = 5120
+    else:
+        max_tok = 3200
+    effort = DEEP_REASONING_EFFORT if mode == "deep" else DEFAULT_REASONING_EFFORT
+    settings: dict[str, Any] = {"max_tokens": max_tok}
+    if effort and effort.lower() != "none":
+        settings["extra_body"] = {"reasoning_effort": effort}
+    return settings
+
+
+def _extract_usage(usage_obj: Any) -> tuple[int, int, int, int]:
+    if not usage_obj:
+        return 0, 0, 0, 0
+    in_tok = int(getattr(usage_obj, "input_tokens", None) or getattr(usage_obj, "request_tokens", None) or 0)
+    out_tok = int(getattr(usage_obj, "output_tokens", None) or getattr(usage_obj, "response_tokens", None) or 0)
+    tot = int(getattr(usage_obj, "total_tokens", None) or (in_tok + out_tok))
+    details = getattr(usage_obj, "details", None) or {}
+    reasoning = int(details.get("reasoning_tokens", 0)) if isinstance(details, dict) else 0
+    return in_tok, out_tok, tot, reasoning
+
+
+def _extract_burned_tokens(exc: Exception) -> int:
+    m = re.search(r"total_tokens=(\d+)", str(exc))
+    return int(m.group(1)) if m else 0
+
+
+def _make_agent(model: Any, prompt: str, mcp_server: Optional[MCPServerStreamableHTTP] = None) -> Agent:
+    kwargs: dict[str, Any] = {"instructions": prompt} if _SUPPORTS_INSTRUCTIONS else {"system_prompt": prompt}
+    if mcp_server is not None:
+        if _SUPPORTS_TOOLSETS:
+            kwargs["toolsets"] = [mcp_server]
+        else:
+            kwargs["mcp_servers"] = [mcp_server]
+    return Agent(model, **kwargs)
+
+
+def _extract_last_target(history: list[ModelMessage]) -> tuple[Optional[str], Optional[str]]:
+    for msg in reversed(history):
+        for part in getattr(msg, "parts", []) or []:
+            content = getattr(part, "content", None)
+            if not isinstance(content, str):
+                continue
+            gh = GITHUB_URL_RE.search(content)
+            if gh:
+                return "github", gh.group(0).rstrip(".,)")
+            for m in PUBLIC_WEB_URL_RE.finditer(content):
+                u = m.group(0).rstrip(".,)")
+                if "github.com/" not in u:
+                    return "web", u
+    return None, None
+
+
+def _detect_sandbox_mount(
+    domain: str,
+    task: str,
+    context_data: str,
+    use_tools: bool,
+    mode: str,
+    history: list[ModelMessage],
+) -> tuple[Optional[str], Optional[str]]:
+    if use_tools:
+        return None, None
+    combined = f"{task}\n{context_data}"
+    if domain == "devsecops" or mode == "offensive":
+        gh = GITHUB_URL_RE.search(combined)
+        if gh:
+            return "devsecops-sandbox", f"Active GitHub repo target: {gh.group(0).rstrip('.,)')}"
+        for m in PUBLIC_WEB_URL_RE.finditer(combined):
+            u = m.group(0).rstrip(".,)")
+            if "github.com/" not in u:
+                return "devsecops-sandbox", f"Active Web target: {u}"
+        kind, prev_url = _extract_last_target(history)
+        if prev_url:
+            label = "Active GitHub repo target (from session)" if kind == "github" else "Active Web target (from session)"
+            return "devsecops-sandbox", f"{label}: {prev_url}"
+    if domain == "database" and SQL_DDL_RE.search(combined):
+        return "database-sandbox", None
+    return None, None
+
+
+async def _init_gateway_tables() -> None:
+    if not db_pool:
+        return
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_sessions (
+                session_id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                domain TEXT NOT NULL DEFAULT 'code',
+                title TEXT NOT NULL DEFAULT 'Sesi Baru',
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_messages (
+                id BIGSERIAL PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                content TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_audit_logs (
+                id BIGSERIAL PRIMARY KEY,
+                actor_id TEXT NOT NULL,
+                role_used TEXT NOT NULL,
+                session_id TEXT,
+                domain TEXT,
+                execution_path TEXT,
+                worker_model_used TEXT,
+                task_preview TEXT,
+                status TEXT NOT NULL,
+                http_status INT NOT NULL DEFAULT 200,
+                error_detail TEXT,
+                latency_ms INT NOT NULL DEFAULT 0,
+                worker_input_tokens INT NOT NULL DEFAULT 0,
+                worker_output_tokens INT NOT NULL DEFAULT 0,
+                total_tokens INT NOT NULL DEFAULT 0,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+
+
+async def _load_history(owner_id: str, session_id: str, domain: str) -> list[ModelMessage]:
+    if not db_pool or not session_id:
+        return []
+    max_chars = 10000 if domain == "code" else 2400
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT m.role, m.content
+            FROM agent_messages m
+            JOIN agent_sessions s ON s.session_id = m.session_id
+            WHERE m.session_id = $1 AND s.owner_id = $2
+            ORDER BY m.id DESC
+            LIMIT $3
+            """,
+            session_id,
+            owner_id,
+            MAX_HISTORY_TURNS * 2,
+        )
+    msgs: list[ModelMessage] = []
+    for r in reversed(rows):
+        if r["role"] == "user":
+            msgs.append(ModelRequest(parts=[UserPromptPart(content=r["content"][:4000])]))
+        else:
+            msgs.append(ModelResponse(parts=[TextPart(content=r["content"][:max_chars])]))
+    return msgs
+
+
+async def _save_turn(owner_id: str, session_id: str, domain: str, user_text: str, assistant_text: str) -> None:
+    if not db_pool or not session_id:
+        return
+    title = user_text.strip().splitlines()[0][:64] or "Sesi Baru"
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO agent_sessions (session_id, owner_id, domain, title, updated_at)
+            VALUES ($1, $2, $3, $4, NOW())
+            ON CONFLICT (session_id) DO UPDATE SET domain = EXCLUDED.domain, updated_at = NOW()
+            """,
+            session_id,
+            owner_id,
+            domain,
+            title,
+        )
+        await conn.execute(
+            "INSERT INTO agent_messages (session_id, role, content) VALUES ($1, 'user', $2)",
+            session_id,
+            user_text,
+        )
+        await conn.execute(
+            "INSERT INTO agent_messages (session_id, role, content) VALUES ($1, 'assistant', $2)",
+            session_id,
+            assistant_text,
+        )
+
+
+async def _log_audit(
+    *,
+    actor: AuthenticatedActor,
+    session_id: str,
+    domain: str,
+    execution_path: str,
+    model_used: str,
+    task: str,
+    status: str,
+    http_status: int,
+    latency_ms: int,
+    in_tok: int = 0,
+    out_tok: int = 0,
+    total_tok: int = 0,
+    error_detail: Optional[str] = None,
+) -> None:
+    if not db_pool:
+        return
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO agent_audit_logs
+                    (actor_id, role_used, session_id, domain, execution_path, worker_model_used,
+                     task_preview, status, http_status, error_detail, latency_ms,
+                     worker_input_tokens, worker_output_tokens, total_tokens)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+                """,
+                actor.user_id,
+                actor.role,
+                session_id,
+                domain,
+                execution_path,
+                model_used,
+                task[:160],
+                status,
+                http_status,
+                error_detail,
+                latency_ms,
+                in_tok,
+                out_tok,
+                total_tok,
+            )
+    except Exception as e:
+        logger.warning("Audit log error: %s", e)
+
+
+async def _route_domain(task: str, allowed: frozenset[str]) -> str:
+    route_agent = _make_agent(
+        router_model,
+        f"Pilih tepat SATU kata domain dari daftar berikut: {', '.join(sorted(allowed))}. Jawab hanya 1 kata tersebut tanpa tanda baca.",
+    )
+    try:
+        res = await route_agent.run(task[:600], model_settings={"max_tokens": 16})
+        picked = re.sub(r"[^a-z]", "", str(res.output).lower())
+        if picked in allowed:
+            return picked
+    except Exception:
+        pass
+    return "code" if "code" in allowed else sorted(allowed)[0]
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global db_pool, redis_client, skills_cache
+    skills_cache = _load_skills()
+    if DATABASE_URL:
+        db_pool = await asyncpg.create_pool(dsn=DATABASE_URL, min_size=1, max_size=6)
+    redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)
+    tenant_manager.bind(db_pool, redis_client)
+    await tenant_manager.init_schema()
+    await _init_gateway_tables()
+    try:
+        yield
+    finally:
+        if db_pool:
+            await db_pool.close()
+        if redis_client:
+            await redis_client.aclose()
+
+
+app = FastAPI(title="Agent Platform Gateway", version=APP_VERSION, lifespan=lifespan)
+app.include_router(tenant_manager.build_router())
+app.include_router(build_rag_router(tenant_manager, lambda: db_pool, MCP_BASE_URL, MCP_AUTH_TOKEN))
+
+
+class AgentRunRequest(BaseModel):
+    domain: Optional[DomainType] = None
+    mode: ModeType = "auto"
+    use_tools: bool = False
+    task: str = Field(..., min_length=1, max_length=20000)
+    session_id: str = Field(default="default", max_length=80)
+    context_data: str = Field(default="", max_length=30000)
+
+
+@app.get("/health")
+async def health():
+    return {
+        "status": "ok",
+        "version": APP_VERSION,
+        "domains_loaded": sorted(skills_cache.keys()),
+        "rbac_roles": list(ROLE_POLICIES.keys()),
+        "multi_tenant": True,
+        "streaming_ready": True,
+        "model_chains": {
+            "router": ROUTER_CHAIN,
+            "worker": WORKER_CHAIN,
+            "fast": FAST_CHAIN,
+            "code": CODE_CHAIN,
+            "offensive": OFFENSIVE_CHAIN,
+        },
+        "audit_db_ready": db_pool is not None,
+    }
+
+
+@app.get("/v1/sessions")
+async def list_sessions(x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(x_api_key)
+    if not db_pool:
+        return {"sessions": []}
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT session_id, domain, title, updated_at
+            FROM agent_sessions
+            WHERE owner_id = $1
+            ORDER BY updated_at DESC
+            LIMIT 40
+            """,
+            actor.user_id,
+        )
+    return {
+        "sessions": [
+            {
+                "session_id": r["session_id"],
+                "domain": r["domain"],
+                "title": r["title"],
+                "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
+            }
+            for r in rows
+        ]
+    }
+
+
+@app.get("/v1/sessions/{session_id}/messages")
+async def get_session_messages(session_id: str, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(x_api_key)
+    if not db_pool:
+        return {"messages": []}
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT m.role, m.content, m.created_at
+            FROM agent_messages m
+            JOIN agent_sessions s ON s.session_id = m.session_id
+            WHERE m.session_id = $1 AND s.owner_id = $2
+            ORDER BY m.id ASC
+            """,
+            session_id,
+            actor.user_id,
+        )
+    return {"messages": [{"role": r["role"], "content": r["content"]} for r in rows]}
+
+
+@app.delete("/v1/sessions/{session_id}")
+async def delete_session(session_id: str, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(x_api_key)
+    if not db_pool:
+        return {"deleted": False}
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM agent_sessions WHERE session_id = $1 AND owner_id = $2",
+            session_id,
+            actor.user_id,
+        )
+    return {"deleted": True, "session_id": session_id}
+
+
+@app.get("/v1/admin/stats")
+async def admin_stats(x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(x_api_key)
+    if not actor.policy.can_view_stats:
+        raise HTTPException(status_code=403, detail="Tidak memiliki akses statistik.")
+    if not db_pool:
+        return {"by_domain": [], "recent": []}
+    async with db_pool.acquire() as conn:
+        by_domain = await conn.fetch(
+            """
+            SELECT domain, COUNT(*) AS requests, COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                   COALESCE(ROUND(AVG(latency_ms)), 0) AS avg_latency_ms
+            FROM agent_audit_logs
+            WHERE created_at >= CURRENT_DATE
+            GROUP BY domain
+            ORDER BY total_tokens DESC
+            """
+        )
+        recent = await conn.fetch(
+            """
+            SELECT actor_id, domain, worker_model_used, status, total_tokens, latency_ms, created_at
+            FROM agent_audit_logs
+            ORDER BY id DESC
+            LIMIT 15
+            """
+        )
+    return {
+        "by_domain": [dict(r) for r in by_domain],
+        "recent": [
+            {**dict(r), "created_at": r["created_at"].isoformat() if r["created_at"] else None}
+            for r in recent
+        ],
+    }
+
+
+def _prepare_execution(
+    actor: AuthenticatedActor,
+    req: AgentRunRequest,
+    domain: str,
+    history: list[ModelMessage],
+) -> tuple[str, Optional[MCPServerStreamableHTTP], str, Optional[str], UsageLimits]:
+    skill = skills_cache.get(domain, {})
+    sandbox_mount, target_hint = _detect_sandbox_mount(
+        domain, req.task, req.context_data, req.use_tools, req.mode, history
+    )
+    headers = {"Authorization": f"Bearer {MCP_AUTH_TOKEN}"} if MCP_AUTH_TOKEN else {}
+
+    if req.use_tools:
+        mount = "database-meta" if (domain == "database" and actor.policy.db_meta_only) else domain
+        mcp = MCPServerStreamableHTTP(url=f"{MCP_BASE_URL}/{mount}/mcp", headers=headers)
+        base_prompt = skill.get("system_prompt") or skill.get("advisory_prompt") or ""
+        path_label = f"live_mcp:{mount}"
+        limits = UsageLimits(request_limit=skill.get("max_iterations", 5), total_tokens_limit=skill.get("max_tokens", 22000))
+    elif sandbox_mount:
+        mcp = MCPServerStreamableHTTP(url=f"{MCP_BASE_URL}/{sandbox_mount}/mcp", headers=headers)
+        base_prompt = SANDBOX_PROMPTS[sandbox_mount]
+        path_label = f"sandbox:{sandbox_mount}"
+        limits = UsageLimits(request_limit=5, total_tokens_limit=skill.get("max_tokens", 22000))
+    else:
+        mcp = None
+        base_prompt = skill.get("advisory_prompt") or ""
+        path_label = "rag_direct" if domain == "office" else "advisory_direct"
+        limits = UsageLimits(request_limit=3, total_tokens_limit=skill.get("max_tokens", 20000))
+
+    if req.mode == "offensive":
+        base_prompt = base_prompt.rstrip() + OFFENSIVE_MODE_ADDENDUM
+    system_prompt = base_prompt.rstrip() + STATIC_SECURITY_FOOTER
+    return system_prompt, mcp, path_label, target_hint, limits
+
+
+def _build_user_prompt(req: AgentRunRequest, extra_sections: list[str]) -> str:
+    parts = [req.task.strip()]
+    if req.context_data.strip():
+        parts.append(f"<context>\n{req.context_data.strip()}\n</context>")
+    parts.extend(extra_sections)
+    return "\n\n".join(parts)
+
+
+@app.post("/v1/agent/run")
+async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(default=None)):
+    started = time.perf_counter()
+    actor = await tenant_manager.authenticate(x_api_key)
+    await tenant_manager.enforce_rate_and_budget(actor)
+    if req.use_tools and not actor.policy.can_use_live_mcp:
+        raise HTTPException(status_code=403, detail=f"RBAC ditolak: role '{actor.role}' tidak diizinkan mengaktifkan Live MCP.")
+
+    domain = req.domain or await _route_domain(req.task, actor.policy.allowed_domains)
+    enforce_domain_and_mode(actor.policy, domain, req.mode)
+    history = await _load_history(actor.user_id, req.session_id, domain)
+    system_prompt, mcp, exec_path, target_hint, limits = _prepare_execution(actor, req, domain, history)
+    model, model_name = _select_worker_model(domain, req.mode)
+    settings = _turn_model_settings(domain, req.mode)
+
+    extra: list[str] = []
+    if target_hint:
+        extra.append(f"<active_target>{target_hint}</active_target>")
+    if domain == "office":
+        rag_ctx, _ = await prefetch_office_context(db_pool, MCP_BASE_URL, MCP_AUTH_TOKEN, req.task, actor.user_id)
+        if rag_ctx:
+            extra.append(f"<knowledge_base>\n{rag_ctx}\n</knowledge_base>")
+
+    user_prompt = _build_user_prompt(req, extra)
+    agent = _make_agent(model, system_prompt, mcp)
+
+    try:
+        if mcp:
+            async with agent:
+                result = await agent.run(user_prompt, message_history=history, usage_limits=limits, model_settings=settings)
+        else:
+            result = await agent.run(user_prompt, message_history=history, usage_limits=limits, model_settings=settings)
+        output_text = str(result.output)
+        in_tok, out_tok, tot_tok, reasoning_tok = _extract_usage(result.usage())
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        budget = await tenant_manager.record_token_usage(actor, tot_tok)
+        await _save_turn(actor.user_id, req.session_id, domain, req.task, output_text)
+        await _log_audit(
+            actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
+            model_used=model_name, task=req.task, status="ok", http_status=200,
+            latency_ms=latency_ms, in_tok=in_tok, out_tok=out_tok, total_tok=tot_tok,
+        )
+        return {
+            "output": output_text,
+            "domain_used": domain,
+            "execution_path": exec_path,
+            "model_used": model_name,
+            "latency_ms": latency_ms,
+            "token_usage": {
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "reasoning_tokens": reasoning_tok,
+                "total_tokens": tot_tok,
+            },
+            "budget": budget,
+        }
+    except UsageLimitExceeded as e:
+        burned = _extract_burned_tokens(e)
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        if burned > 0:
+            await tenant_manager.record_token_usage(actor, burned)
+        await _log_audit(
+            actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
+            model_used=model_name, task=req.task, status="limit_exceeded", http_status=429,
+            latency_ms=latency_ms, out_tok=burned, total_tok=burned, error_detail=str(e),
+        )
+        raise HTTPException(status_code=429, detail=f"Batas keamanan token/iterasi tercapai: {e}")
+
+
+@app.post("/v1/agent/stream")
+async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(x_api_key)
+    await tenant_manager.enforce_rate_and_budget(actor)
+    if req.use_tools and not actor.policy.can_use_live_mcp:
+        raise HTTPException(status_code=403, detail=f"RBAC ditolak: role '{actor.role}' tidak diizinkan mengaktifkan Live MCP.")
+
+    def _sse(event: str, data: dict) -> str:
+        return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+    async def event_gen():
+        started = time.perf_counter()
+        domain = req.domain or "code"
+        exec_path = "advisory_direct"
+        model_name = WORKER_CHAIN[0]
+        try:
+            yield _sse("status", {"stage": "routing"})
+            router_skipped = req.domain is not None
+            domain = req.domain or await _route_domain(req.task, actor.policy.allowed_domains)
+            enforce_domain_and_mode(actor.policy, domain, req.mode)
+
+            history = await _load_history(actor.user_id, req.session_id, domain)
+            system_prompt, mcp, exec_path, target_hint, limits = _prepare_execution(actor, req, domain, history)
+            model, model_name = _select_worker_model(domain, req.mode)
+            settings = _turn_model_settings(domain, req.mode)
+
+            yield _sse("meta", {
+                "actor_id": actor.user_id,
+                "role_used": actor.role,
+                "domain_used": domain,
+                "execution_path": exec_path,
+                "model_used": model_name,
+                "router_skipped": router_skipped,
+                "session_id": req.session_id,
+            })
+
+            extra: list[str] = []
+            if target_hint:
+                extra.append(f"<active_target>{target_hint}</active_target>")
+            if domain == "office":
+                yield _sse("status", {"stage": "retrieving_rag"})
+                rag_ctx, _ = await prefetch_office_context(db_pool, MCP_BASE_URL, MCP_AUTH_TOKEN, req.task, actor.user_id)
+                if rag_ctx:
+                    extra.append(f"<knowledge_base>\n{rag_ctx}\n</knowledge_base>")
+
+            user_prompt = _build_user_prompt(req, extra)
+            agent = _make_agent(model, system_prompt, mcp)
+
+            full_chunks: list[str] = []
+            if mcp:
+                yield _sse("status", {"stage": "executing_mcp_tools" if req.use_tools else "executing_sandbox_mcp", "domain": domain})
+                async with agent:
+                    result = await agent.run(user_prompt, message_history=history, usage_limits=limits, model_settings=settings)
+                text_out = str(result.output)
+                full_chunks.append(text_out)
+                yield _sse("delta", {"text": text_out})
+                in_tok, out_tok, tot_tok, reasoning_tok = _extract_usage(result.usage())
+            else:
+                yield _sse("status", {"stage": "streaming"})
+                async with agent.run_stream(user_prompt, message_history=history, usage_limits=limits, model_settings=settings) as stream_res:
+                    async for delta in stream_res.stream_text(delta=True):
+                        if delta:
+                            full_chunks.append(delta)
+                            yield _sse("delta", {"text": delta})
+                    in_tok, out_tok, tot_tok, reasoning_tok = _extract_usage(stream_res.usage())
+
+            final_text = "".join(full_chunks)
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            budget = await tenant_manager.record_token_usage(actor, tot_tok)
+            await _save_turn(actor.user_id, req.session_id, domain, req.task, final_text)
+            await _log_audit(
+                actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
+                model_used=model_name, task=req.task, status="ok", http_status=200,
+                latency_ms=latency_ms, in_tok=in_tok, out_tok=out_tok, total_tok=tot_tok,
+            )
+            yield _sse("done", {
+                "domain_used": domain,
+                "execution_path": exec_path,
+                "model_used": model_name,
+                "latency_ms": latency_ms,
+                "token_usage": {
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "reasoning_tokens": reasoning_tok,
+                    "total_tokens": tot_tok,
+                },
+                "budget": budget,
+            })
+        except UsageLimitExceeded as e:
+            burned = _extract_burned_tokens(e)
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            if burned > 0:
+                await tenant_manager.record_token_usage(actor, burned)
+            await _log_audit(
+                actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
+                model_used=model_name, task=req.task, status="limit_exceeded", http_status=429,
+                latency_ms=latency_ms, out_tok=burned, total_tok=burned, error_detail=str(e),
+            )
+            yield _sse("error", {"status": 429, "detail": f"Batas keamanan token/iterasi tercapai: {e}"})
+        except HTTPException as e:
+            yield _sse("error", {"status": e.status_code, "detail": e.detail})
+        except Exception as e:
+            logger.exception("Stream error")
+            yield _sse("error", {"status": 500, "detail": f"Error internal gateway: {e}"})
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+
+if STATIC_WEB_DIR.exists() and (STATIC_WEB_DIR / "index.html").exists():
+    assets_dir = STATIC_WEB_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}")
+    async def serve_spa(full_path: str):
+        if full_path.startswith(("v1/", "health", "docs", "openapi.json")):
+            return JSONResponse({"detail": "Not found"}, status_code=404)
+        candidate = (STATIC_WEB_DIR / full_path).resolve()
+        if full_path and str(candidate).startswith(str(STATIC_WEB_DIR.resolve())) and candidate.is_file():
+            return FileResponse(str(candidate))
+        return FileResponse(str(STATIC_WEB_DIR / "index.html"))

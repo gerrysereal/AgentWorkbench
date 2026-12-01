@@ -1,0 +1,51 @@
+# === Secrets & Environment ===
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*secret*.json
+*credentials*.json
+
+# === Python ===
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# === Node / Frontend (Vite + React) ===
+web/node_modules/
+web/dist/
+web/.vite/
+web/*.tsbuildinfo
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# === Runtime Workspace, Data & Backups ===
+workspace/*
+!workspace/.gitkeep
+*.log
+*.sql
+*.dump
+*.bak
+*.sqlite
+*.sqlite3
+*.tar.gz
+*.zip
+
+# === OS & Editor ===
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
