@@ -49,7 +49,7 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
         can_ingest_rag=False,
         can_view_stats=True,
         db_meta_only=False,
-        can_use_live_mcp=True,
+        can_use_live_mcp=False,
     ),
     "secops": RolePolicy(
         name="secops",
@@ -58,7 +58,7 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
         can_ingest_rag=False,
         can_view_stats=True,
         db_meta_only=True,
-        can_use_live_mcp=True,
+        can_use_live_mcp=False,
     ),
     "qa": RolePolicy(
         name="qa",
