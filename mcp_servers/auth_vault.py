@@ -164,32 +164,52 @@ def store_ephemeral_auth(owner_id: str, target_url: str, auth_header: str, ttl_s
 
 
 def _audit_login_set_cookies(resp: httpx.Response) -> list[str]:
-    """Audit flag keamanan Set-Cookie dari respons login tanpa mengekspos nilainya."""
+    """Audit flag & lifecycle Set-Cookie dari respons login tanpa mengekspos nilainya."""
     report: list[str] = []
-    for raw in resp.headers.get_list("set-cookie")[:10]:
-        name = raw.split("=", 1)[0].strip()
-        lower = raw.lower()
-        flags = []
-        missing = []
-        for flag in ("httponly", "secure", "samesite"):
-            if flag in lower:
-                flags.append(flag)
-            else:
-                missing.append(flag)
-        ss_val = ""
-        for part in raw.split(";"):
-            p_strip = part.strip()
-            if p_strip.lower().startswith("samesite="):
-                ss_val = p_strip
-                break
-        status = f"flags=[{', '.join(flags) or 'none'}]"
-        if ss_val:
-            status += f" ({ss_val})"
-        if missing:
-            status += f" | MISSING=[{', '.join(missing)}]"
-        report.append(f"Cookie `{name}`: {status}")
-    return report
+    for raw in resp.headers.get_list("set-cookie")[:12]:
+        parts = [part.strip() for part in raw.split(";") if part.strip()]
+        if not parts or "=" not in parts[0]:
+            continue
+        name, val = parts[0].split("=", 1)
+        name = name.strip()
+        val = val.strip()
 
+        flags: list[str] = []
+        attrs: list[str] = []
+        is_cleared = val == "" or val.lower() in ('""', "deleted")
+
+        for part in parts[1:]:
+            pl = part.lower()
+            if pl == "httponly":
+                flags.append("httponly")
+            elif pl == "secure":
+                flags.append("secure")
+            elif pl.startswith("samesite="):
+                flags.append("samesite")
+                attrs.append(part)
+            elif pl.startswith("max-age="):
+                attrs.append(part)
+                try:
+                    if int(part.split("=", 1)[1].strip()) <= 0:
+                        is_cleared = True
+                except ValueError:
+                    pass
+            elif pl.startswith("expires="):
+                attrs.append(part)
+                if "1970" in pl or "1969" in pl:
+                    is_cleared = True
+            elif pl.startswith("path=") or pl.startswith("domain="):
+                attrs.append(part)
+
+        action = "CLEARED" if is_cleared else "SET"
+        missing = [f for f in ("httponly", "secure", "samesite") if f not in flags]
+        detail = f"action={action} | flags=[{', '.join(flags) or 'none'}]"
+        if attrs:
+            detail += f" | attrs=[{', '.join(attrs)}]"
+        if missing and not is_cleared:
+            detail += f" | MISSING=[{', '.join(missing)}]"
+        report.append(f"Cookie `{name}`: {detail}")
+    return report
 
 def _find_token_in_json(obj: Any, depth: int = 0) -> str:
     if depth > 4:
