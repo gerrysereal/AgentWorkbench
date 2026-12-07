@@ -88,6 +88,12 @@ export default function App() {
   const [prompt, setPrompt] = useState("");
   const [contextData, setContextData] = useState("");
   const [showContext, setShowContext] = useState(false);
+  const [showAuthGuard, setShowAuthGuard] = useState(false);
+  const [authMode, setAuthMode] = useState<"header" | "login">("header");
+  const [authHeader, setAuthHeader] = useState("");
+  const [loginUrl, setLoginUrl] = useState("");
+  const [loginEmail, setLoginEmail] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
   const [showSidebar, setShowSidebar] = useState(true);
   const [showInspector, setShowInspector] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("telemetry");
@@ -244,6 +250,14 @@ export default function App() {
           task: text,
           session_id: sessionId,
           context_data: contextData,
+          ...(authMode === "header" && authHeader.trim()
+            ? { auth_header: authHeader.trim() }
+            : authMode === "login" && loginUrl.trim() && loginEmail.trim() && loginPassword
+              ? {
+                  login_url: loginUrl.trim(),
+                  login_payload: JSON.stringify({ email: loginEmail.trim(), password: loginPassword }),
+                }
+              : {}),
         },
         {
           onStatus: (stage) => {
@@ -404,28 +418,7 @@ export default function App() {
         </header>
 
         <div className="flex-1 overflow-y-auto px-6 py-6">
-          {messages.length === 0 ? (
-            <div className="mx-auto mt-16 max-w-lg">
-              <h2 className="text-lg font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
-                {welcome.title}
-              </h2>
-              <p className="mt-2 text-sm leading-relaxed text-zinc-500 dark:text-zinc-400">
-                {welcome.desc}
-              </p>
-              {selectedDomain === "office" && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowInspector(true);
-                    setInspectorTab("knowledge");
-                  }}
-                  className="mt-4 rounded-lg border border-zinc-300 bg-white px-3.5 py-2 text-xs font-medium text-zinc-800 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                >
-                  Kelola Dokumen Knowledge Base
-                </button>
-              )}
-            </div>
-          ) : (
+          {messages.length === 0 ? null ) : (
             <div className="mx-auto max-w-3xl space-y-6">
               {messages.map((m) => (
                 <article key={m.id}>
@@ -507,6 +500,81 @@ export default function App() {
               />
             )}
 
+            {showAuthGuard && (
+              <div className="space-y-2 rounded-xl border border-emerald-300/70 bg-emerald-50/40 p-3 dark:border-emerald-900/70 dark:bg-emerald-950/20">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-emerald-800 dark:text-emerald-300">
+                    Ephemeral Auth Guard (Zero-LLM Exposure · Origin-Pinned · Auto-Wipe)
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setAuthMode("header")}
+                      className={`rounded px-2 py-0.5 ${authMode === "header" ? "bg-emerald-700 text-white" : "bg-white text-zinc-600 dark:bg-zinc-900 dark:text-zinc-300"}`}
+                    >
+                      Header / Cookie
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAuthMode("login")}
+                      className={`rounded px-2 py-0.5 ${authMode === "login" ? "bg-emerald-700 text-white" : "bg-white text-zinc-600 dark:bg-zinc-900 dark:text-zinc-300"}`}
+                    >
+                      Login Exchange
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthHeader("");
+                        setLoginUrl("");
+                        setLoginEmail("");
+                        setLoginPassword("");
+                      }}
+                      className="rounded px-2 py-0.5 text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                    >
+                      Bersihkan
+                    </button>
+                  </div>
+                </div>
+                {authMode === "header" ? (
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={authHeader}
+                    onChange={(e) => setAuthHeader(e.target.value)}
+                    placeholder="Cookie: session=... atau Authorization: Bearer ..."
+                    className="w-full rounded-lg border border-zinc-300 bg-white px-3 py-1.5 font-mono text-xs text-zinc-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+                  />
+                ) : (
+                  <div className="grid gap-2 sm:grid-cols-3">
+                    <input
+                      type="url"
+                      autoComplete="off"
+                      value={loginUrl}
+                      onChange={(e) => setLoginUrl(e.target.value)}
+                      placeholder="https://runara.web.id/api/auth/login"
+                      className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 font-mono text-xs text-zinc-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+                    />
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      value={loginEmail}
+                      onChange={(e) => setLoginEmail(e.target.value)}
+                      placeholder="Email akun uji"
+                      className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 font-mono text-xs text-zinc-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+                    />
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                      placeholder="Password"
+                      className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 font-mono text-xs text-zinc-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="rounded-2xl border border-zinc-300 bg-white shadow-sm focus-within:border-zinc-900 dark:border-zinc-700 dark:bg-[#16181c] dark:focus-within:border-zinc-400">
               <textarea
                 rows={3}
@@ -563,6 +631,24 @@ export default function App() {
                   >
                     {showContext ? "Tutup konteks" : "+ Konteks"}
                   </button>
+
+                  {(selectedDomain === "devsecops" || selectedMode === "offensive") && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAuthGuard((v) => !v)}
+                      className={`rounded-lg border px-2 py-1 text-xs font-medium transition-colors ${
+                        (authMode === "header" && authHeader.trim()) ||
+                        (authMode === "login" && loginUrl.trim() && loginEmail.trim() && loginPassword)
+                          ? "border-emerald-400 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                          : "border-transparent text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                      }`}
+                    >
+                      {(authMode === "header" && authHeader.trim()) ||
+                      (authMode === "login" && loginUrl.trim() && loginEmail.trim() && loginPassword)
+                        ? "Auth Guard: ON"
+                        : "+ Auth Guard"}
+                    </button>
+                  )}
                 </div>
 
                 <div>

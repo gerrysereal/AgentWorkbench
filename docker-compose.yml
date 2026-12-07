@@ -48,6 +48,7 @@ services:
       WORKSPACE_ROOT: /workspace
     volumes:
       - ./workspace:/workspace:ro
+      - fastembed_cache:/cache
     ports:
       - "127.0.0.1:8001:8001"
 
@@ -77,4 +78,5 @@ services:
       - "127.0.0.1:8000:8000"
 
 volumes:
+  fastembed_cache:
   pgdata:

@@ -1,0 +1,331 @@
+import ipaddress
+import json
+import re
+import secrets
+import socket
+import time
+import urllib.parse
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+USER_AGENT = "EngineeringTeam-QA-Scanner/1.2 (+authorized-security-test)"
+
+BLOCKED_AUTH_PATH_FRAGMENTS = (
+    "/logout", "/signout", "/sign-out", "/log-out",
+    "/delete", "/destroy", "/deactivate", "/remove-account",
+    "/billing/cancel", "/revoke",
+)
+
+SENSITIVE_HEADER_KEYS = ("authorization", "cookie", "x-api-key")
+
+
+@dataclass
+class EphemeralAuthEntry:
+    ref: str
+    owner_id: str
+    allowed_origin: str
+    headers: dict[str, str]
+    secret_values: list[str]
+    expires_at: float
+
+
+_VAULT: dict[str, EphemeralAuthEntry] = {}
+
+
+def is_ip_public(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return not (
+        ip.is_private or ip.is_loopback or ip.is_link_local
+        or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+    )
+
+
+def validate_public_url(raw_url: str) -> tuple[str, str, int]:
+    url = raw_url.strip()
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("URL harus memakai skema http:// atau https://")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("Hostname tidak valid.")
+    if host in ("localhost", "ip6-localhost") or host.endswith((".local", ".internal", ".localhost")):
+        raise ValueError("Target lokal/internal diblokir oleh kebijakan anti-SSRF.")
+    if "." not in host and not is_ip_public(host):
+        raise ValueError("Hostname internal/single-label diblokir oleh kebijakan anti-SSRF.")
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        raise ValueError(f"DNS lookup gagal untuk '{host}': {e}")
+
+    resolved_ips = {info[4][0] for info in infos if info[4]}
+    if not resolved_ips:
+        raise ValueError(f"Tidak ada IP yang ter-resolve untuk '{host}'.")
+    for ip_str in resolved_ips:
+        if not is_ip_public(ip_str):
+            raise ValueError(f"Target resolve ke alamat non-publik ({ip_str}); diblokir anti-SSRF.")
+    return url, host, port
+
+
+def extract_origin(url: str) -> str:
+    p = urllib.parse.urlparse(url.strip())
+    scheme = p.scheme.lower()
+    host = (p.hostname or "").lower()
+    port = p.port
+    default_port = 443 if scheme == "https" else 80
+    if port and port != default_port:
+        return f"{scheme}://{host}:{port}"
+    return f"{scheme}://{host}"
+
+
+def is_blocked_auth_path(url_or_path: str) -> bool:
+    path = urllib.parse.urlparse(url_or_path).path.lower()
+    return any(frag in path for frag in BLOCKED_AUTH_PATH_FRAGMENTS)
+
+
+def _purge_expired() -> None:
+    now = time.monotonic()
+    expired = [k for k, v in _VAULT.items() if v.expires_at <= now]
+    for k in expired:
+        _VAULT.pop(k, None)
+
+
+def _parse_header_block(raw_auth: str) -> tuple[dict[str, str], list[str]]:
+    raw = (raw_auth or "").strip()
+    if not raw:
+        raise ValueError("Header autentikasi kosong.")
+    headers: dict[str, str] = {}
+    secrets_list: list[str] = []
+
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if ":" in line:
+            k, v = line.split(":", 1)
+            key = k.strip()
+            val = v.strip()
+            if key.lower() not in SENSITIVE_HEADER_KEYS or not val:
+                raise ValueError("Hanya header Authorization, Cookie, atau X-API-Key yang diizinkan.")
+            headers[key] = val
+            secrets_list.append(val)
+            if val.lower().startswith("bearer "):
+                secrets_list.append(val[7:].strip())
+            elif key.lower() == "cookie":
+                for pair in val.split(";"):
+                    if "=" in pair:
+                        cval = pair.split("=", 1)[1].strip()
+                        if len(cval) >= 8:
+                            secrets_list.append(cval)
+        elif line.lower().startswith("bearer "):
+            headers["Authorization"] = line
+            secrets_list.append(line)
+            secrets_list.append(line[7:].strip())
+        else:
+            raise ValueError("Format header tidak dikenali. Gunakan 'Cookie: ...' atau 'Authorization: Bearer ...'.")
+
+    if not headers:
+        raise ValueError("Tidak ada header autentikasi valid.")
+    unique_secrets = sorted({s for s in secrets_list if len(s) >= 8}, key=len, reverse=True)
+    return headers, unique_secrets
+
+
+def store_ephemeral_auth(owner_id: str, target_url: str, auth_header: str, ttl_sec: int = 180) -> dict[str, Any]:
+    _purge_expired()
+    clean_url, _, _ = validate_public_url(target_url)
+    origin = extract_origin(clean_url)
+    headers, secret_values = _parse_header_block(auth_header)
+
+    ref = f"cred_{secrets.token_hex(8)}"
+    ttl = max(30, min(int(ttl_sec), 300))
+    _VAULT[ref] = EphemeralAuthEntry(
+        ref=ref,
+        owner_id=owner_id,
+        allowed_origin=origin,
+        headers=headers,
+        secret_values=secret_values,
+        expires_at=time.monotonic() + ttl,
+    )
+    return {
+        "auth_ref": ref,
+        "allowed_origin": origin,
+        "header_names": sorted(headers.keys()),
+        "expires_in": ttl,
+        "cookie_audit": ["Header/Cookie ditempel manual (flag Set-Cookie tidak terlihat dari sisi klien)."],
+    }
+
+
+def _audit_login_set_cookies(resp: httpx.Response) -> list[str]:
+    """Audit flag keamanan Set-Cookie dari respons login tanpa mengekspos nilainya."""
+    report: list[str] = []
+    for raw in resp.headers.get_list("set-cookie")[:10]:
+        name = raw.split("=", 1)[0].strip()
+        lower = raw.lower()
+        flags = []
+        missing = []
+        for flag in ("httponly", "secure", "samesite"):
+            if flag in lower:
+                flags.append(flag)
+            else:
+                missing.append(flag)
+        ss_val = ""
+        for part in raw.split(";"):
+            p_strip = part.strip()
+            if p_strip.lower().startswith("samesite="):
+                ss_val = p_strip
+                break
+        status = f"flags=[{', '.join(flags) or 'none'}]"
+        if ss_val:
+            status += f" ({ss_val})"
+        if missing:
+            status += f" | MISSING=[{', '.join(missing)}]"
+        report.append(f"Cookie `{name}`: {status}")
+    return report
+
+
+def _find_token_in_json(obj: Any, depth: int = 0) -> str:
+    if depth > 4:
+        return ""
+    if isinstance(obj, dict):
+        for key in ("access_token", "accessToken", "token", "jwt", "id_token"):
+            val = obj.get(key)
+            if isinstance(val, str) and len(val.strip()) >= 12:
+                return val.strip()
+        for sub_key in ("data", "result", "session", "auth"):
+            if sub_key in obj:
+                found = _find_token_in_json(obj[sub_key], depth + 1)
+                if found:
+                    return found
+    return ""
+
+
+async def exchange_login_to_vault(
+    owner_id: str,
+    login_url: str,
+    payload_json: str,
+    target_url: str = "",
+    ttl_sec: int = 180,
+) -> dict[str, Any]:
+    """Menukar kredensial login langsung ke target tanpa pernah mengirim password ke LLM."""
+    _purge_expired()
+    clean_login, _, _ = validate_public_url(login_url)
+    login_origin = extract_origin(clean_login)
+    pin_origin = extract_origin(validate_public_url(target_url)[0]) if target_url.strip() else login_origin
+
+    if login_origin != pin_origin:
+        raise ValueError("AUTH_GUARD: Origin login_url harus sama dengan origin target audit.")
+
+    try:
+        body = json.loads(payload_json)
+    except Exception:
+        raise ValueError("login_payload harus berupa JSON valid (mis. {\"email\":\"...\",\"password\":\"...\"}). ")
+    if not isinstance(body, dict) or not body:
+        raise ValueError("login_payload harus berupa objek JSON non-kosong.")
+
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(12.0, connect=6.0),
+        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+    ) as client:
+        resp = await client.post(clean_login, json=body, follow_redirects=False)
+
+    # Segera hapus referensi body kredensial dari memori
+    body.clear()
+
+    if resp.status_code >= 400:
+        raise ValueError(f"Login ke target gagal (HTTP {resp.status_code}). Periksa URL login atau kredensial akun uji.")
+
+    headers: dict[str, str] = {}
+    secrets_list: list[str] = []
+
+    if resp.cookies:
+        cookie_pairs = [f"{k}={v}" for k, v in resp.cookies.items()]
+        if cookie_pairs:
+            cookie_str = "; ".join(cookie_pairs)
+            headers["Cookie"] = cookie_str
+            secrets_list.append(cookie_str)
+            for v in resp.cookies.values():
+                if len(v) >= 8:
+                    secrets_list.append(v)
+
+    try:
+        resp_json = resp.json()
+        tok = _find_token_in_json(resp_json)
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+            secrets_list.append(tok)
+    except Exception:
+        pass
+
+    if not headers:
+        raise ValueError(
+            f"Login mengembalikan HTTP {resp.status_code}, tetapi tidak ditemukan Set-Cookie maupun token JSON."
+        )
+
+    ref = f"cred_{secrets.token_hex(8)}"
+    ttl = max(30, min(int(ttl_sec), 300))
+    unique_secrets = sorted({s for s in secrets_list if len(s) >= 8}, key=len, reverse=True)
+    _VAULT[ref] = EphemeralAuthEntry(
+        ref=ref,
+        owner_id=owner_id,
+        allowed_origin=pin_origin,
+        headers=headers,
+        secret_values=unique_secrets,
+        expires_at=time.monotonic() + ttl,
+    )
+    cookie_audit = _audit_login_set_cookies(resp)
+    return {
+        "auth_ref": ref,
+        "allowed_origin": pin_origin,
+        "header_names": sorted(headers.keys()),
+        "expires_in": ttl,
+        "cookie_audit": cookie_audit or ["Login menggunakan token JSON (tidak menerbitkan Set-Cookie)."],
+    }
+
+
+def resolve_ephemeral_auth(auth_ref: str, request_url: str) -> tuple[dict[str, str], list[str]]:
+    _purge_expired()
+    ref = (auth_ref or "").strip()
+    if not ref:
+        return {}, []
+    if not ref.startswith("cred_"):
+        raise ValueError("AUTH_GUARD: Kredensial mentah dilarang lewat parameter LLM. Gunakan handle auth_ref (cred_*).")
+    entry = _VAULT.get(ref)
+    if not entry:
+        raise ValueError("AUTH_GUARD: Handle auth_ref tidak valid atau sudah kedaluwarsa/dihapus.")
+
+    req_origin = extract_origin(request_url)
+    if req_origin != entry.allowed_origin:
+        raise ValueError(
+            f"AUTH_GUARD: Origin tidak cocok ({req_origin} != {entry.allowed_origin}). Pengiriman kredensial diblokir."
+        )
+    if is_blocked_auth_path(request_url):
+        raise ValueError("AUTH_GUARD: Path logout/destruktif diblokir saat sesi authenticated aktif.")
+    return dict(entry.headers), list(entry.secret_values)
+
+
+def revoke_ephemeral_auth(auth_ref: str) -> bool:
+    return _VAULT.pop((auth_ref or "").strip(), None) is not None
+
+
+def redact_secrets(text: str, secret_values: list[str]) -> str:
+    if not text:
+        return text
+    out = text
+    for sec in secret_values:
+        if sec and sec in out:
+            out = out.replace(sec, "[REDACTED_BY_AUTH_GUARD]")
+    # Sensor token JWT tambahan yang mungkin muncul di preview respons
+    out = re.sub(
+        r"eyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}",
+        "[REDACTED_JWT]",
+        out,
+    )
+    return out

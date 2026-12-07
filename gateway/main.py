@@ -99,7 +99,7 @@ SANDBOX_PROMPTS: dict[str, str] = {
         "Aturan eksekusi:\n"
         "1. Mode non-offensive (auto/fast/deep): panggil `audit_web_target` atau `audit_github_repo` 1 kali lalu sajikan analisis berbasis bukti.\n"
         "2. Mode offensive: WAJIB jalankan full-chain sesuai instruksi [MODE OFFENSIVE QA] di bawah.\n"
-        "3. Jika user menyertakan Authorization/Cookie uji di konteks, teruskan ke parameter `auth_header`.\n"
+        "3. Jika blok `<ephemeral_auth>` menyediakan `auth_ref`, WAJIB teruskan nilai `auth_ref` tersebut ke `audit_web_target` dan `probe_web_endpoint` (dengan checks='methods,cors,reflection,headers,authz'). JANGAN pernah meminta password/cookie mentah di chat.\n"
         "4. Jangan pernah mengarang temuan; seluruh klaim wajib merujuk output aktual dari tool. Tanpa emoji."
     ),
     "database-sandbox": (
@@ -112,12 +112,17 @@ OFFENSIVE_MODE_ADDENDUM = (
     "\n\n[MODE OFFENSIVE QA / AUTHORIZED SECURITY AUDIT - FULL CHAIN]\n"
     "Saat mengaudit target URL website publik, JALANKAN RANGKAIAN FULL-CHAIN secara otomatis sebelum menulis laporan akhir:\n"
     "1. Panggil `audit_web_target(target_url)` untuk memetakan TLS, isi CSP, header, cookie, sensitive paths, JS chunks, dan auto-probe endpoint API.\n"
-    "2. Panggil `probe_web_endpoint(target_url, checks='methods,cors,reflection,headers')` pada URL utama (dan opsional 1 endpoint API kritis jika ditemukan).\n"
+    "2. Panggil `probe_web_endpoint` pada URL utama dan endpoint API aktual hasil temuan (jika rute SPA `/auth/*` mengembalikan 404/HTML, uji versi `/api/auth/*` dengan `checks='methods,cors,headers,authz'` dan teruskan `auth_ref`).\n"
     "3. Panggil `run_nuclei_scan(target_url, profile='quick')` MAKSIMAL 1 kali (gunakan profile='api' jika target dominan REST/GraphQL/Swagger; JANGAN ulangi profile lain jika timeout atau kosong).\n"
     "\nStruktur laporan akhir WAJIB memuat bagian berikut secara konkret dan padat:\n"
     "1. **Ringkasan Eksekutif & Tech Stack** (WAF/CDN, TLS, fingerprint, permukaan serang yang terdeteksi).\n"
     "2. **Tabel Bukti Teknis (Evidence)** — tampilkan nilai aktual CSP + hasil bedah directive-nya, status sensitive paths, daftar endpoint API & status HTTP dari probing, hasil active probe, dan ringkasan output Nuclei.\n"
     "3. **Temuan Terverifikasi (CRITICAL -> HIGH -> MEDIUM -> LOW -> INFO)** — untuk setiap temuan sertakan Bukti Aktual, Dampak Risiko, dan Remediasi Teknis (config/header/kode).\n"
+    "   ATURAN KALIBRASI KETAT:\n"
+    "   - Endpoint yang hanya merespons 405 saat GET (belum diuji POST/PUT/DELETE) DILARANG dinaikkan menjadi Temuan Terverifikasi CRITICAL/HIGH/MEDIUM; masukkan ke bagian **Coverage Gap / Perlu Uji Manual**.\n"
+    "   - Untuk audit cookie sesi, WAJIB rujuk `login_set_cookie_audit` di `<ephemeral_auth>`; jangan mengklaim cookie sesi aman bila hanya memeriksa halaman root SPA.\n"
+    "   - Jangan menebak framework/runtime backend kecuali ada header/fingerprint eksplisit; tandai sebagai spekulasi bila tidak ada bukti.\n"
+    "   - Pada skenario curl manual, JANGAN menuliskan handle `cred_*` (handle otomatis dihapus setelah turn selesai).\n"
     "4. **Rekomendasi Uji Manual Lanjutan (Authorized QA)** — susun 3-5 skenario pengujian terarah yang relevan dengan attack surface aktual target (mis. AuthZ/IDOR pada endpoint API terdeteksi, bypass CSP/CORS, rate-limit, session handling) lengkap dengan perintah `curl` verifikasi yang aman dan non-destruktif."
 )
 
@@ -500,6 +505,92 @@ app.include_router(tenant_manager.build_router())
 app.include_router(build_rag_router(tenant_manager, lambda: db_pool, MCP_BASE_URL, MCP_AUTH_TOKEN))
 
 
+RAW_CRED_LEAK_RE = re.compile(
+    r"(?i)(?:^|\s)(?:authorization\s*:\s*bearer\s+\S{10,}|cookie\s*:\s*[^\s;]{2,}=[^\s;]{6,}|set-cookie\s*:)\S*|eyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}"
+)
+
+
+def _enforce_inbound_credential_guard(domain: str, mode: str, task: str, context_data: str) -> None:
+    """Blokir kredensial mentah yang tidak sengaja ditempel di prompt/konteks agar tidak bocor ke LLM eksternal."""
+    if domain != "devsecops" and mode != "offensive":
+        return
+    combined = f"{task}\n{context_data}"
+    if RAW_CRED_LEAK_RE.search(combined):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "AUTH_GUARD: Terdeteksi Authorization/Cookie/JWT mentah di teks prompt atau Konteks. "
+                "Demi keamanan (agar kredensial tidak terkirim ke provider LLM & tidak tersimpan di riwayat chat), "
+                "hapus dari teks dan masukkan melalui panel '+ Auth Guard'."
+            ),
+        )
+
+
+def _extract_web_target_url(task: str, context_data: str, history: list[ModelMessage]) -> Optional[str]:
+    combined = f"{task}\n{context_data}"
+    for m in PUBLIC_WEB_URL_RE.finditer(combined):
+        u = m.group(0).rstrip(".,)")
+        if "github.com/" not in u:
+            return u
+    kind, prev_url = _extract_last_target(history)
+    if kind == "web" and prev_url:
+        return prev_url
+    return None
+
+
+async def _mint_ephemeral_auth(
+    actor: AuthenticatedActor,
+    req: "AgentRunRequest",
+    target_url: Optional[str],
+) -> Optional[dict[str, Any]]:
+    has_header = bool(req.auth_header.strip())
+    has_login = bool(req.login_url.strip() and req.login_payload.strip())
+    if not has_header and not has_login:
+        return None
+
+    headers = {"Authorization": f"Bearer {MCP_AUTH_TOKEN}"} if MCP_AUTH_TOKEN else {}
+    async with httpx.AsyncClient(timeout=18.0) as client:
+        if has_header:
+            if not target_url:
+                raise HTTPException(status_code=400, detail="AUTH_GUARD: Sertakan URL target publik di instruksi agar Auth Guard dapat mengunci origin.")
+            resp = await client.post(
+                f"{MCP_BASE_URL}/internal/ephemeral-auth",
+                headers=headers,
+                json={"owner_id": actor.user_id, "target_url": target_url, "auth_header": req.auth_header, "ttl_sec": 180},
+            )
+        else:
+            resp = await client.post(
+                f"{MCP_BASE_URL}/internal/ephemeral-login",
+                headers=headers,
+                json={
+                    "owner_id": actor.user_id,
+                    "login_url": req.login_url.strip(),
+                    "payload_json": req.login_payload.strip(),
+                    "target_url": target_url or req.login_url.strip(),
+                    "ttl_sec": 180,
+                },
+            )
+    if resp.status_code != 200:
+        detail = resp.text[:240]
+        try:
+            detail = resp.json().get("detail", detail)
+        except Exception:
+            pass
+        raise HTTPException(status_code=400, detail=str(detail))
+    return resp.json()
+
+
+async def _revoke_ephemeral_auth(auth_ref: Optional[str]) -> None:
+    if not auth_ref:
+        return
+    headers = {"Authorization": f"Bearer {MCP_AUTH_TOKEN}"} if MCP_AUTH_TOKEN else {}
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            await client.delete(f"{MCP_BASE_URL}/internal/ephemeral-auth/{auth_ref}", headers=headers)
+    except Exception:
+        pass
+
+
 class AgentRunRequest(BaseModel):
     domain: Optional[DomainType] = None
     mode: ModeType = "auto"
@@ -507,6 +598,9 @@ class AgentRunRequest(BaseModel):
     task: str = Field(..., min_length=1, max_length=20000)
     session_id: str = Field(default="default", max_length=80)
     context_data: str = Field(default="", max_length=30000)
+    auth_header: str = Field(default="", max_length=4000)
+    login_url: str = Field(default="", max_length=500)
+    login_payload: str = Field(default="", max_length=2000)
 
 
 @app.get("/health")
@@ -684,14 +778,26 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
 
     domain = req.domain or await _route_domain(req.task, actor.policy.allowed_domains)
     enforce_domain_and_mode(actor.policy, domain, req.mode)
+    _enforce_inbound_credential_guard(domain, req.mode, req.task, req.context_data)
     history = await _load_history(actor.user_id, req.session_id, domain)
     system_prompt, mcp, exec_path, target_hint, limits = _prepare_execution(actor, req, domain, history)
     model, model_name = _select_worker_model(domain, req.mode)
     settings = _turn_model_settings(domain, req.mode)
 
+    web_target = _extract_web_target_url(req.task, req.context_data, history)
+    auth_info = await _mint_ephemeral_auth(actor, req, web_target)
+    auth_ref = auth_info["auth_ref"] if auth_info else None
+
     extra: list[str] = []
     if target_hint:
         extra.append(f"<active_target>{target_hint}</active_target>")
+    if auth_info:
+        extra.append(
+            f"<ephemeral_auth>auth_ref={auth_info['auth_ref']} | allowed_origin={auth_info['allowed_origin']} | "
+            f"headers={','.join(auth_info.get('header_names', []))} | "
+            f"login_set_cookie_audit={'; '.join(auth_info.get('cookie_audit') or ['tidak tersedia'])} "
+            f"(Gunakan auth_ref ini pada audit_web_target dan probe_web_endpoint)</ephemeral_auth>"
+        )
     if domain == "office":
         rag_ctx, _ = await prefetch_office_context(db_pool, MCP_BASE_URL, MCP_AUTH_TOKEN, req.task, actor.user_id)
         if rag_ctx:
@@ -741,6 +847,8 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
             latency_ms=latency_ms, out_tok=burned, total_tok=burned, error_detail=str(e),
         )
         raise HTTPException(status_code=429, detail=f"Batas keamanan token/iterasi tercapai: {e}")
+    finally:
+        await _revoke_ephemeral_auth(auth_ref)
 
 
 @app.post("/v1/agent/stream")
@@ -758,16 +866,22 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
         domain = req.domain or "code"
         exec_path = "advisory_direct"
         model_name = WORKER_CHAIN[0]
+        auth_ref: Optional[str] = None
         try:
             yield _sse("status", {"stage": "routing"})
             router_skipped = req.domain is not None
             domain = req.domain or await _route_domain(req.task, actor.policy.allowed_domains)
             enforce_domain_and_mode(actor.policy, domain, req.mode)
+            _enforce_inbound_credential_guard(domain, req.mode, req.task, req.context_data)
 
             history = await _load_history(actor.user_id, req.session_id, domain)
             system_prompt, mcp, exec_path, target_hint, limits = _prepare_execution(actor, req, domain, history)
             model, model_name = _select_worker_model(domain, req.mode)
             settings = _turn_model_settings(domain, req.mode)
+
+            web_target = _extract_web_target_url(req.task, req.context_data, history)
+            auth_info = await _mint_ephemeral_auth(actor, req, web_target)
+            auth_ref = auth_info["auth_ref"] if auth_info else None
 
             yield _sse("meta", {
                 "actor_id": actor.user_id,
@@ -782,6 +896,13 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
             extra: list[str] = []
             if target_hint:
                 extra.append(f"<active_target>{target_hint}</active_target>")
+            if auth_info:
+                extra.append(
+                    f"<ephemeral_auth>auth_ref={auth_info['auth_ref']} | allowed_origin={auth_info['allowed_origin']} | "
+                    f"headers={','.join(auth_info.get('header_names', []))} | "
+                    f"login_set_cookie_audit={'; '.join(auth_info.get('cookie_audit') or ['tidak tersedia'])} "
+                    f"(Gunakan auth_ref ini pada audit_web_target dan probe_web_endpoint)</ephemeral_auth>"
+                )
             if domain == "office":
                 yield _sse("status", {"stage": "retrieving_rag"})
                 rag_ctx, _ = await prefetch_office_context(db_pool, MCP_BASE_URL, MCP_AUTH_TOKEN, req.task, actor.user_id)
@@ -847,6 +968,8 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
         except Exception as e:
             logger.exception("Stream error")
             yield _sse("error", {"status": 500, "detail": f"Error internal gateway: {e}"})
+        finally:
+            await _revoke_ephemeral_auth(auth_ref)
 
     return StreamingResponse(event_gen(), media_type="text/event-stream")
 

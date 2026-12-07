@@ -39,6 +39,7 @@ from fastembed import TextEmbedding
 
 from db_policy import validate_ddl_proposal
 from devsecops import run_full_audit, run_gitleaks, run_sast_patterns, run_trivy
+from auth_vault import exchange_login_to_vault, revoke_ephemeral_auth, store_ephemeral_auth
 from web_scanner import audit_web_target_async, probe_web_endpoint_async, run_nuclei_scan_async
 
 MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
@@ -511,15 +512,15 @@ async def read_repo_file(repo_url: str, file_path: str, start_line: int = 1, end
 
 
 @devsecops_sandbox_mcp.tool()
-async def audit_web_target(target_url: str, auth_header: str = "") -> str:
-    """Audit keamanan endpoint website publik (anti-SSRF): TLS, CSP parser, security headers, cookies, CORS, sensitive paths, 10 JS chunks & auto-probe API routes. Opsional auth_header (mis. 'Authorization: Bearer ...' atau 'Cookie: ...')."""
-    return await audit_web_target_async(target_url, auth_header=auth_header)
+async def audit_web_target(target_url: str, auth_ref: str = "") -> str:
+    """Audit keamanan endpoint website publik (anti-SSRF): TLS, CSP parser, security headers, cookies, CORS, sensitive paths, 10 JS chunks & auto-probe API routes. Teruskan handle auth_ref (cred_*) jika tersedia di konteks."""
+    return await audit_web_target_async(target_url, auth_ref=auth_ref)
 
 
 @devsecops_sandbox_mcp.tool()
-async def probe_web_endpoint(target_url: str, method: str = "GET", checks: str = "methods,cors,reflection,headers", auth_header: str = "") -> str:
-    """Uji aktif ringan dan non-destruktif pada endpoint publik tertentu (HTTP methods, CORS, header/cache, input reflection & error disclosure)."""
-    return await probe_web_endpoint_async(target_url, method=method, checks=checks, auth_header=auth_header)
+async def probe_web_endpoint(target_url: str, method: str = "GET", checks: str = "methods,cors,reflection,headers,authz", auth_ref: str = "") -> str:
+    """Uji aktif non-destruktif pada endpoint publik tertentu (AuthZ differential check, HTTP methods, CORS, header/cache, input reflection). Teruskan handle auth_ref (cred_*) jika tersedia."""
+    return await probe_web_endpoint_async(target_url, method=method, checks=checks, auth_ref=auth_ref)
 
 
 @devsecops_sandbox_mcp.tool()
@@ -558,3 +559,68 @@ sub_apps = {
 
 for mount_path, sub_app in sub_apps.items():
     app.mount(mount_path, sub_app)
+
+
+# === Ephemeral Auth Guard Endpoints (Internal Gateway Only) ===
+from fastapi import Header as _VaultHeader, HTTPException as _VaultHTTPException
+from pydantic import BaseModel as _VaultBaseModel
+import secrets as _vault_secrets
+
+
+class _EphemeralAuthReq(_VaultBaseModel):
+    owner_id: str
+    target_url: str
+    auth_header: str
+    ttl_sec: int = 180
+
+
+class _EphemeralLoginReq(_VaultBaseModel):
+    owner_id: str
+    login_url: str
+    payload_json: str
+    target_url: str = ""
+    ttl_sec: int = 180
+
+
+def _verify_internal_mcp_token(authorization: str | None) -> None:
+    expected = os.getenv("MCP_AUTH_TOKEN", "").strip()
+    if not expected:
+        return
+    token = (authorization or "").replace("Bearer ", "", 1).strip()
+    if not token or not _vault_secrets.compare_digest(token, expected):
+        raise _VaultHTTPException(status_code=401, detail="Unauthorized internal MCP call")
+
+
+@app.post("/internal/ephemeral-auth")
+async def create_ephemeral_auth_endpoint(
+    req: _EphemeralAuthReq,
+    authorization: str | None = _VaultHeader(default=None),
+):
+    _verify_internal_mcp_token(authorization)
+    try:
+        return store_ephemeral_auth(req.owner_id, req.target_url, req.auth_header, req.ttl_sec)
+    except ValueError as e:
+        raise _VaultHTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/internal/ephemeral-login")
+async def create_ephemeral_login_endpoint(
+    req: _EphemeralLoginReq,
+    authorization: str | None = _VaultHeader(default=None),
+):
+    _verify_internal_mcp_token(authorization)
+    try:
+        return await exchange_login_to_vault(
+            req.owner_id, req.login_url, req.payload_json, req.target_url, req.ttl_sec
+        )
+    except ValueError as e:
+        raise _VaultHTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/internal/ephemeral-auth/{auth_ref}")
+async def delete_ephemeral_auth_endpoint(
+    auth_ref: str,
+    authorization: str | None = _VaultHeader(default=None),
+):
+    _verify_internal_mcp_token(authorization)
+    return {"revoked": revoke_ephemeral_auth(auth_ref)}
