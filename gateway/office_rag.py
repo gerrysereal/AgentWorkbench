@@ -1,4 +1,5 @@
 import io
+import time
 from typing import Optional
 
 import asyncpg
@@ -41,14 +42,18 @@ async def prefetch_office_context(
     query: str,
     owner_id: str = "global",
     top_k: int = 3,
-) -> tuple[str, int]:
+) -> tuple[str, int, int, int]:
+    """Kembalikan (konteks, jumlah chunk, embed_ms, retrieve_ms) untuk observability RAG."""
     if not db_pool or not query.strip():
-        return "", 0
+        return "", 0, 0, 0
     try:
+        t_embed = time.perf_counter()
         vecs = await _embed_texts(mcp_base_url, mcp_token, [query])
+        embed_ms = int((time.perf_counter() - t_embed) * 1000)
         if not vecs:
-            return "", 0
+            return "", 0, embed_ms, 0
         q_vec = "[" + ",".join(f"{v:.6f}" for v in vecs[0]) + "]"
+        t_retr = time.perf_counter()
         async with db_pool.acquire() as conn:
             rows = await conn.fetch(
                 """
@@ -63,15 +68,16 @@ async def prefetch_office_context(
                 q_vec,
                 max(1, min(top_k, 6)),
             )
+        retrieve_ms = int((time.perf_counter() - t_retr) * 1000)
         if not rows:
-            return "", 0
+            return "", 0, embed_ms, retrieve_ms
         blocks = [
             f"[Dokumen: {r['title']} | Sumber: {r['source']} | Scope: {r['owner_id']}]\n{r['content']}"
             for r in rows
         ]
-        return "\n\n---\n\n".join(blocks), len(rows)
+        return "\n\n---\n\n".join(blocks), len(rows), embed_ms, retrieve_ms
     except Exception:
-        return "", 0
+        return "", 0, 0, 0
 
 
 def build_rag_router(tenant_manager, get_pool_fn, mcp_base_url: str, mcp_token: str) -> APIRouter:

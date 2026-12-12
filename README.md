@@ -233,6 +233,14 @@ Lakukan authenticated security audit pada https://<DOMAIN_TARGET>/ dengan fokus:
 
 ## Riwayat Pengembangan (Changelog)
 
+### v2.10 — Reliability & Usage Accounting
+
+- Atomic budget reservation (`reserve_tokens`/`settle_tokens`) di Redis mencegah run paralel melewati kuota token harian; sisa reservasi dilepas, kelebihan usage ditagihkan saat settle.
+- Event usage LLM terpadu di tabel `llm_usage_events` (stage `router`/`worker`) dan observability RAG di tabel `rag_events` (jumlah chunk, embed_ms, retrieve_ms).
+- Endpoint `/ready` memeriksa database, redis, mcp-hub, dan provider LLM; `/health` tetap ringan tanpa call eksternal.
+- Lifecycle SSE eksplisit (`budget_reserved`, `auth_guard_minted`, `rag_prefetched`) serta pencatatan status `cancelled` (klien memutus koneksi) dan `timeout`.
+- Tool call tracking dari riwayat pesan agent: daftar `tool_calls` disimpan pada `agent_audit_logs` dan dikembalikan pada respons/`done` event; `AGENT_RUN_TIMEOUT` membatasi eksekusi non-streaming.
+
 ### v2.9 — Multi-Provider LLM Routing & Diagnostics
 
 - Membangun `gateway/llm_providers.py`: registry multi-provider/multi-key untuk endpoint kompatibel OpenAI maupun Anthropic-native, dengan deteksi placeholder API key dan `_UnavailableModel` yang gagal cepat dengan pesan jelas.

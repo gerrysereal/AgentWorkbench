@@ -156,6 +156,75 @@ class TenantManager:
             "remaining": remaining,
         }
 
+    async def reserve_tokens(self, actor: AuthenticatedActor, est_tokens: int) -> int:
+        """Reservasi token atomic (INCRBY) sebelum run dimulai.
+
+        Mencegah run paralel melewati budget harian. Mengembalikan jumlah yang
+        berhasil direservasi (0 bila budget unlimited atau redis tidak tersedia).
+        Raise HTTPException 429 bila reservasi melebihi sisa budget; reservasi
+        dilepas kembali (DECRBY) sebelum raise.
+        """
+        if not self.redis or actor.daily_token_budget <= 0:
+            return 0
+        est = max(0, int(est_tokens))
+        if est <= 0:
+            return 0
+        # Kap reservasi ke sisa budget agar tidak menolak prematur bila estimasi melampaui sisa.
+        used_now = await self.get_tokens_used_today(actor.user_id)
+        remaining = max(0, actor.daily_token_budget - used_now)
+        reserve = min(est, remaining) if remaining > 0 else 0
+        if reserve <= 0:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Kuota token harian habis ({used_now:,} / {actor.daily_token_budget:,} tok). Reset pukul 00:00 WIB.",
+            )
+        bkey = self._budget_key(actor.user_id)
+        used = int(await self.redis.incrby(bkey, reserve))
+        await self.redis.expire(bkey, 172800)
+        if used > actor.daily_token_budget:
+            # Lepas reservasi kembali (race antar permintaan paralel).
+            await self.redis.decrby(bkey, reserve)
+            raise HTTPException(
+                status_code=429,
+                detail=f"Kuota token harian habis ({used:,} / {actor.daily_token_budget:,} tok). Reset pukul 00:00 WIB.",
+            )
+        return reserve
+
+    async def settle_tokens(
+        self,
+        actor: AuthenticatedActor,
+        reserved: int,
+        actual: Optional[int],
+    ) -> dict:
+        """Rekonsiliasi reservasi dengan usage aktual. `actual=None` (error tak diketahui)
+        mempertahankan reservasi penuh (dianggap terbakar)."""
+        if not self.redis:
+            return {"date": _today_wib(), "used": 0, "budget": actor.daily_token_budget, "remaining": -1}
+        bkey = self._budget_key(actor.user_id)
+        if actual is not None:
+            diff = max(0, int(actual)) - int(reserved)
+            if diff != 0:
+                await self.redis.incrby(bkey, diff)  # diff negatif melepas token
+                await self.redis.expire(bkey, 172800)
+        used = await self.get_tokens_used_today(actor.user_id)
+        remaining = max(0, actor.daily_token_budget - used) if actor.daily_token_budget > 0 else -1
+        return {
+            "date": _today_wib(),
+            "used": used,
+            "budget": actor.daily_token_budget,
+            "remaining": remaining,
+        }
+
+    async def get_budget_status(self, actor: AuthenticatedActor) -> dict:
+        used = await self.get_tokens_used_today(actor.user_id) if self.redis else 0
+        remaining = max(0, actor.daily_token_budget - used) if actor.daily_token_budget > 0 else -1
+        return {
+            "date": _today_wib(),
+            "used": used,
+            "budget": actor.daily_token_budget,
+            "remaining": remaining,
+        }
+
     def build_router(self) -> APIRouter:
         router = APIRouter()
 
