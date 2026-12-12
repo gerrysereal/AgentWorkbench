@@ -29,7 +29,16 @@ from llm_providers import (
     failure_from,
     provider_kind_of,
 )
-from office_rag import build_rag_router, prefetch_office_context
+from office_rag import build_rag_router, embed_texts, prefetch_office_context
+from optimization import (
+    cache_eligible,
+    compress_context,
+    estimate_cost,
+    fallback_info,
+    intelligent_route,
+    load_pricing,
+    prune_history,
+)
 from rbac import AuthenticatedActor, ROLE_POLICIES, enforce_domain_and_mode
 from tenants import TenantManager
 
@@ -72,6 +81,13 @@ DEFAULT_REASONING_EFFORT = os.getenv("DEFAULT_REASONING_EFFORT", "none")
 DEEP_REASONING_EFFORT = os.getenv("DEEP_REASONING_EFFORT", "low")
 MAX_HISTORY_TURNS = int(os.getenv("MAX_HISTORY_TURNS", "3"))
 AGENT_RUN_TIMEOUT = float(os.getenv("AGENT_RUN_TIMEOUT", "600"))
+
+# Token optimization
+SEMANTIC_CACHE_ENABLED = os.getenv("SEMANTIC_CACHE_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+SEMANTIC_CACHE_TTL_SEC = int(os.getenv("SEMANTIC_CACHE_TTL_SEC", "86400"))
+SEMANTIC_CACHE_THRESHOLD = float(os.getenv("SEMANTIC_CACHE_THRESHOLD", "0.06"))
+CONTEXT_MAX_CHARS = int(os.getenv("CONTEXT_MAX_CHARS", "8000"))
+MODEL_PRICING = load_pricing()
 
 _AGENT_SIG = inspect.signature(Agent.__init__).parameters
 _SUPPORTS_INSTRUCTIONS = "instructions" in _AGENT_SIG
@@ -174,18 +190,22 @@ code_model = _build_model_chain(CODE_CHAIN)
 offensive_model = _build_model_chain(OFFENSIVE_CHAIN)
 
 
-def _select_worker_model(domain: str, mode: ModeType) -> tuple[Any, str]:
-    if mode == "offensive":
-        return offensive_model, OFFENSIVE_CHAIN[0]
-    if mode == "fast":
-        return fast_model, FAST_CHAIN[0]
-    if mode == "deep":
-        return worker_model, WORKER_CHAIN[0]
-    if domain == "code":
-        return code_model, CODE_CHAIN[0]
-    if domain == "office":
-        return fast_model, FAST_CHAIN[0]
-    return worker_model, WORKER_CHAIN[0]
+def _select_worker_model(
+    domain: str, mode: ModeType, task: str = "", context_len: int = 0
+) -> tuple[Any, str, Any, list[str]]:
+    decision = intelligent_route(domain, mode, task, context_len)
+    mapping: dict[str, tuple[Any, list[str]]] = {
+        "offensive": (offensive_model, OFFENSIVE_CHAIN),
+        "code": (code_model, CODE_CHAIN),
+        "worker": (worker_model, WORKER_CHAIN),
+        "fast": (fast_model, FAST_CHAIN),
+    }
+    model, chain = mapping.get(decision.tier, (worker_model, WORKER_CHAIN))
+    return model, chain[0], decision, chain
+
+
+def _routing_payload(decision: Any) -> dict[str, Any]:
+    return {"tier": decision.tier, "reason": decision.reason, "strategy": "heuristic"}
 
 
 def _turn_model_settings(domain: str, mode: ModeType, model: Any = None) -> dict[str, Any]:
@@ -378,12 +398,48 @@ async def _init_gateway_tables() -> None:
             )
             """
         )
+        # Phase 3: cost tracking + semantic cache.
+        await conn.execute(
+            "ALTER TABLE llm_usage_events ADD COLUMN IF NOT EXISTS cost_usd NUMERIC(14,8) NOT NULL DEFAULT 0"
+        )
+        await conn.execute(
+            "ALTER TABLE llm_usage_events ADD COLUMN IF NOT EXISTS attempt INT NOT NULL DEFAULT 1"
+        )
+        await conn.execute(
+            "ALTER TABLE llm_usage_events ADD COLUMN IF NOT EXISTS fallback_used BOOLEAN NOT NULL DEFAULT FALSE"
+        )
+        await conn.execute(
+            "ALTER TABLE agent_audit_logs ADD COLUMN IF NOT EXISTS cost_usd NUMERIC(14,8) NOT NULL DEFAULT 0"
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS semantic_cache (
+                id BIGSERIAL PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                query_text TEXT NOT NULL,
+                embedding vector,
+                response TEXT NOT NULL,
+                response_meta JSONB,
+                hits INT NOT NULL DEFAULT 0,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                expires_at TIMESTAMPTZ NOT NULL
+            )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_semantic_cache_scope
+            ON semantic_cache (owner_id, domain, mode, expires_at)
+            """
+        )
 
 
 async def _load_history(owner_id: str, session_id: str, domain: str) -> list[ModelMessage]:
     if not db_pool or not session_id:
         return []
-    max_chars = 10000 if domain == "code" else 2400
+    budget_chars = 12000 if domain == "code" else 6000
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
             """
@@ -398,12 +454,14 @@ async def _load_history(owner_id: str, session_id: str, domain: str) -> list[Mod
             owner_id,
             MAX_HISTORY_TURNS * 2,
         )
+    turns = [(str(r["role"]), r["content"] or "") for r in reversed(rows)]
+    pruned = prune_history(turns, budget_chars)
     msgs: list[ModelMessage] = []
-    for r in reversed(rows):
-        if r["role"] == "user":
-            msgs.append(ModelRequest(parts=[UserPromptPart(content=r["content"][:4000])]))
+    for role, content in pruned:
+        if role == "user":
+            msgs.append(ModelRequest(parts=[UserPromptPart(content=content[:4000])]))
         else:
-            msgs.append(ModelResponse(parts=[TextPart(content=r["content"][:max_chars])]))
+            msgs.append(ModelResponse(parts=[TextPart(content=content[:10000 if domain == "code" else 2400])]))
     return msgs
 
 
@@ -451,6 +509,7 @@ async def _log_audit(
     total_tok: int = 0,
     error_detail: Optional[str] = None,
     tool_calls: Optional[list[str]] = None,
+    cost_usd: float = 0.0,
 ) -> None:
     if not db_pool:
         return
@@ -461,8 +520,8 @@ async def _log_audit(
                 INSERT INTO agent_audit_logs
                     (actor_id, role_used, session_id, domain, execution_path, worker_model_used,
                      task_preview, status, http_status, error_detail, latency_ms,
-                     worker_input_tokens, worker_output_tokens, total_tokens, tool_calls)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+                     worker_input_tokens, worker_output_tokens, total_tokens, tool_calls, cost_usd)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
                 """,
                 actor.user_id,
                 actor.role,
@@ -479,6 +538,7 @@ async def _log_audit(
                 out_tok,
                 total_tok,
                 json.dumps(tool_calls or []),
+                cost_usd,
             )
     except Exception as e:
         logger.warning("Audit log error: %s", e)
@@ -495,6 +555,9 @@ async def _log_llm_usage(
     out_tok: int = 0,
     reasoning_tok: int = 0,
     total_tok: int = 0,
+    cost_usd: float = 0.0,
+    attempt: int = 1,
+    fallback_used: bool = False,
 ) -> None:
     """Event usage LLM terpadu (router/worker/tool-turn) untuk akuntansi biaya."""
     if not db_pool:
@@ -505,8 +568,9 @@ async def _log_llm_usage(
                 """
                 INSERT INTO llm_usage_events
                     (actor_id, session_id, domain, stage, model_used,
-                     input_tokens, output_tokens, reasoning_tokens, total_tokens)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                     input_tokens, output_tokens, reasoning_tokens, total_tokens,
+                     cost_usd, attempt, fallback_used)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
                 """,
                 actor.user_id,
                 session_id,
@@ -517,6 +581,9 @@ async def _log_llm_usage(
                 out_tok,
                 reasoning_tok,
                 total_tok,
+                cost_usd,
+                attempt,
+                fallback_used,
             )
     except Exception as e:
         logger.warning("LLM usage log error: %s", e)
@@ -560,6 +627,88 @@ def _extract_tool_calls(messages: list) -> list[str]:
     except Exception:
         return calls
     return calls
+
+
+def _cost_and_fallback(model_name: str, chain: list[str], in_tok: int, out_tok: int) -> tuple[float, int, bool]:
+    cost = estimate_cost(model_name, in_tok, out_tok, MODEL_PRICING)
+    attempt, used_fallback = fallback_info(model_name, chain)
+    return cost, attempt, used_fallback
+
+
+def _cache_query_text(domain: str, task: str, context_data: str) -> str:
+    return f"{domain}|{task.strip()}\n{context_data.strip()}"[:4000]
+
+
+async def _semantic_cache_lookup(actor: AuthenticatedActor, text: str, domain: str, mode: str) -> Optional[dict]:
+    """Cari jawaban cache semantik yang ter-scope ke tenant (owner_id+domain+mode)."""
+    if not SEMANTIC_CACHE_ENABLED or not db_pool or not MCP_AUTH_TOKEN:
+        return None
+    try:
+        vecs = await embed_texts(MCP_BASE_URL, MCP_AUTH_TOKEN, [text])
+        if not vecs:
+            return None
+        q_vec = "[" + ",".join(f"{v:.6f}" for v in vecs[0]) + "]"
+        async with db_pool.acquire() as conn:
+            await conn.execute("DELETE FROM semantic_cache WHERE expires_at <= NOW()")
+            row = await conn.fetchrow(
+                """
+                SELECT id, response, response_meta, (embedding <=> $1::vector) AS distance
+                FROM semantic_cache
+                WHERE owner_id = $2 AND domain = $3 AND mode = $4 AND expires_at > NOW()
+                ORDER BY embedding <=> $1::vector
+                LIMIT 1
+                """,
+                q_vec,
+                actor.user_id,
+                domain,
+                mode,
+            )
+            if not row:
+                return None
+            distance = float(row["distance"]) if row["distance"] is not None else 1.0
+            if distance > SEMANTIC_CACHE_THRESHOLD:
+                return None
+            await conn.execute("UPDATE semantic_cache SET hits = hits + 1 WHERE id = $1", row["id"])
+    except Exception as e:
+        logger.warning("Semantic cache lookup error: %s", e)
+        return None
+    meta = row["response_meta"]
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except Exception:
+            meta = {}
+    return {"response": row["response"], "meta": meta or {}, "distance": distance}
+
+
+async def _semantic_cache_store(
+    actor: AuthenticatedActor, text: str, domain: str, mode: str, response: str, meta: dict
+) -> None:
+    if not SEMANTIC_CACHE_ENABLED or not db_pool or not MCP_AUTH_TOKEN or not response.strip():
+        return
+    try:
+        vecs = await embed_texts(MCP_BASE_URL, MCP_AUTH_TOKEN, [text])
+        if not vecs:
+            return
+        q_vec = "[" + ",".join(f"{v:.6f}" for v in vecs[0]) + "]"
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO semantic_cache
+                    (owner_id, domain, mode, query_text, embedding, response, response_meta, expires_at)
+                VALUES ($1,$2,$3,$4,$5::vector,$6,$7, NOW() + make_interval(secs => $8))
+                """,
+                actor.user_id,
+                domain,
+                mode,
+                text[:2000],
+                q_vec,
+                response,
+                json.dumps(meta),
+                SEMANTIC_CACHE_TTL_SEC,
+            )
+    except Exception as e:
+        logger.warning("Semantic cache store error: %s", e)
 
 
 async def _route_domain(
@@ -940,8 +1089,9 @@ def _prepare_execution(
 
 def _build_user_prompt(req: AgentRunRequest, extra_sections: list[str]) -> str:
     parts = [req.task.strip()]
-    if req.context_data.strip():
-        parts.append(f"<context>\n{req.context_data.strip()}\n</context>")
+    ctx = compress_context(req.context_data, CONTEXT_MAX_CHARS)
+    if ctx:
+        parts.append(f"<context>\n{ctx}\n</context>")
     parts.extend(extra_sections)
     return "\n\n".join(parts)
 
@@ -963,12 +1113,43 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
     system_prompt, mcp, exec_path, target_hint, limits = _prepare_execution(actor, req, domain, history)
     # Reservasi token atomic sebelum eksekusi agar run paralel tidak melewati budget.
     reserved = await tenant_manager.reserve_tokens(actor, int(limits.total_tokens_limit or 0))
-    model, model_name = _select_worker_model(domain, req.mode)
+    model, model_name, route_decision, used_chain = _select_worker_model(
+        domain, req.mode, req.task, len(req.context_data)
+    )
     settings = _turn_model_settings(domain, req.mode, model)
 
     web_target = _extract_web_target_url(req.task, req.context_data, history)
     auth_info = await _mint_ephemeral_auth(actor, req, web_target)
     auth_ref = auth_info["auth_ref"] if auth_info else None
+
+    # Semantic cache (tenant-scoped) hanya untuk jalur advisory tanpa tool/kredensial.
+    cache_text = _cache_query_text(domain, req.task, req.context_data)
+    cache_hit = None
+    if cache_eligible(domain, req.mode, req.use_tools, auth_ref is not None):
+        cache_hit = await _semantic_cache_lookup(actor, cache_text, domain, req.mode)
+    if cache_hit:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        await tenant_manager.settle_tokens(actor, reserved, 0)
+        await _revoke_ephemeral_auth(auth_ref, actor.user_id)
+        await _log_audit(
+            actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
+            model_used=str((cache_hit.get("meta") or {}).get("model_used") or "cached"),
+            task=req.task, status="cache_hit", http_status=200, latency_ms=latency_ms,
+        )
+        return {
+            "output": cache_hit["response"],
+            "domain_used": domain,
+            "execution_path": exec_path,
+            "model_used": str((cache_hit.get("meta") or {}).get("model_used") or "cached"),
+            "latency_ms": latency_ms,
+            "routing": _routing_payload(route_decision),
+            "cache": {"hit": True, "distance": round(cache_hit["distance"], 4)},
+            "token_usage": {"input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0},
+            "tool_calls": [],
+            "cost_usd": 0.0,
+            "fallback": {"used": False, "attempt": 0},
+            "budget": await tenant_manager.get_budget_status(actor),
+        }
 
     extra: list[str] = []
     if target_hint:
@@ -1008,25 +1189,34 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
         in_tok, out_tok, tot_tok, reasoning_tok = _extract_usage(result.usage())
         tool_calls = _extract_tool_calls(result.all_messages())
         latency_ms = int((time.perf_counter() - started) * 1000)
+        cost_usd, attempt, used_fallback = _cost_and_fallback(model_name, used_chain, in_tok, out_tok)
         budget = await tenant_manager.settle_tokens(actor, reserved, tot_tok)
         await _log_llm_usage(
             actor=actor, stage="worker", domain=domain, session_id=req.session_id,
             model_used=model_name, in_tok=in_tok, out_tok=out_tok,
             reasoning_tok=reasoning_tok, total_tok=tot_tok,
+            cost_usd=cost_usd, attempt=attempt, fallback_used=used_fallback,
         )
         await _save_turn(actor.user_id, req.session_id, domain, req.task, output_text)
         await _log_audit(
             actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
             model_used=model_name, task=req.task, status="ok", http_status=200,
             latency_ms=latency_ms, in_tok=in_tok, out_tok=out_tok, total_tok=tot_tok,
-            tool_calls=tool_calls,
+            tool_calls=tool_calls, cost_usd=cost_usd,
         )
+        if cache_eligible(domain, req.mode, req.use_tools, auth_ref is not None):
+            await _semantic_cache_store(
+                actor, cache_text, domain, req.mode, output_text,
+                {"model_used": model_name, "domain": domain, "mode": req.mode},
+            )
         return {
             "output": output_text,
             "domain_used": domain,
             "execution_path": exec_path,
             "model_used": model_name,
             "latency_ms": latency_ms,
+            "routing": _routing_payload(route_decision),
+            "cache": {"hit": False},
             "token_usage": {
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
@@ -1034,6 +1224,8 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
                 "total_tokens": tot_tok,
             },
             "tool_calls": tool_calls,
+            "cost_usd": cost_usd,
+            "fallback": {"used": used_fallback, "attempt": attempt},
             "budget": budget,
         }
     except asyncio.TimeoutError:
@@ -1110,7 +1302,9 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
             system_prompt, mcp, exec_path, target_hint, limits = _prepare_execution(actor, req, domain, history)
             reserved = await tenant_manager.reserve_tokens(actor, int(limits.total_tokens_limit or 0))
             yield _sse("lifecycle", {"stage": "budget_reserved", "tokens": reserved})
-            model, model_name = _select_worker_model(domain, req.mode)
+            model, model_name, route_decision, used_chain = _select_worker_model(
+                domain, req.mode, req.task, len(req.context_data)
+            )
             settings = _turn_model_settings(domain, req.mode, model)
 
             web_target = _extract_web_target_url(req.task, req.context_data, history)
@@ -1119,6 +1313,37 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
             if auth_info:
                 yield _sse("lifecycle", {"stage": "auth_guard_minted"})
 
+            # Semantic cache (tenant-scoped) untuk jalur advisory tanpa tool/kredensial.
+            cache_text = _cache_query_text(domain, req.task, req.context_data)
+            cache_hit = None
+            if cache_eligible(domain, req.mode, req.use_tools, auth_ref is not None):
+                cache_hit = await _semantic_cache_lookup(actor, cache_text, domain, req.mode)
+            if cache_hit:
+                await tenant_manager.settle_tokens(actor, reserved, 0)
+                await _revoke_ephemeral_auth(auth_ref, actor.user_id)
+                latency_ms = int((time.perf_counter() - started) * 1000)
+                await _log_audit(
+                    actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
+                    model_used=str((cache_hit.get("meta") or {}).get("model_used") or "cached"),
+                    task=req.task, status="cache_hit", http_status=200, latency_ms=latency_ms,
+                )
+                yield _sse("lifecycle", {"stage": "cache_hit", "distance": round(cache_hit["distance"], 4)})
+                yield _sse("delta", {"text": cache_hit["response"]})
+                yield _sse("done", {
+                    "domain_used": domain,
+                    "execution_path": exec_path,
+                    "model_used": str((cache_hit.get("meta") or {}).get("model_used") or "cached"),
+                    "latency_ms": latency_ms,
+                    "routing": _routing_payload(route_decision),
+                    "cache": {"hit": True, "distance": round(cache_hit["distance"], 4)},
+                    "tool_calls": [],
+                    "token_usage": {"input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0},
+                    "cost_usd": 0.0,
+                    "fallback": {"used": False, "attempt": 0},
+                    "budget": await tenant_manager.get_budget_status(actor),
+                })
+                return
+
             yield _sse("meta", {
                 "actor_id": actor.user_id,
                 "role_used": actor.role,
@@ -1126,6 +1351,7 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
                 "execution_path": exec_path,
                 "model_used": model_name,
                 "router_skipped": router_skipped,
+                "routing": _routing_payload(route_decision),
                 "session_id": req.session_id,
             })
 
@@ -1181,24 +1407,33 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
                 (result if mcp else stream_res).all_messages()
             )
             latency_ms = int((time.perf_counter() - started) * 1000)
+            cost_usd, attempt, used_fallback = _cost_and_fallback(model_name, used_chain, in_tok, out_tok)
             budget = await tenant_manager.settle_tokens(actor, reserved, tot_tok)
             await _log_llm_usage(
                 actor=actor, stage="worker", domain=domain, session_id=req.session_id,
                 model_used=model_name, in_tok=in_tok, out_tok=out_tok,
                 reasoning_tok=reasoning_tok, total_tok=tot_tok,
+                cost_usd=cost_usd, attempt=attempt, fallback_used=used_fallback,
             )
             await _save_turn(actor.user_id, req.session_id, domain, req.task, final_text)
             await _log_audit(
                 actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
                 model_used=model_name, task=req.task, status="ok", http_status=200,
                 latency_ms=latency_ms, in_tok=in_tok, out_tok=out_tok, total_tok=tot_tok,
-                tool_calls=tool_calls,
+                tool_calls=tool_calls, cost_usd=cost_usd,
             )
+            if cache_eligible(domain, req.mode, req.use_tools, auth_ref is not None):
+                await _semantic_cache_store(
+                    actor, cache_text, domain, req.mode, final_text,
+                    {"model_used": model_name, "domain": domain, "mode": req.mode},
+                )
             yield _sse("done", {
                 "domain_used": domain,
                 "execution_path": exec_path,
                 "model_used": model_name,
                 "latency_ms": latency_ms,
+                "routing": _routing_payload(route_decision),
+                "cache": {"hit": False},
                 "tool_calls": tool_calls,
                 "token_usage": {
                     "input_tokens": in_tok,
@@ -1206,6 +1441,8 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
                     "reasoning_tokens": reasoning_tok,
                     "total_tokens": tot_tok,
                 },
+                "cost_usd": cost_usd,
+                "fallback": {"used": used_fallback, "attempt": attempt},
                 "budget": budget,
             })
         except asyncio.CancelledError:

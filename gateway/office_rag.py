@@ -35,6 +35,11 @@ async def _embed_texts(mcp_base_url: str, mcp_token: str, texts: list[str]) -> l
         return resp.json().get("vectors") or []
 
 
+async def embed_texts(mcp_base_url: str, mcp_token: str, texts: list[str]) -> list[list[float]]:
+    """Alias publik untuk embedding via mcp-hub (dipakai semantic cache gateway)."""
+    return await _embed_texts(mcp_base_url, mcp_token, texts)
+
+
 async def prefetch_office_context(
     db_pool: Optional[asyncpg.Pool],
     mcp_base_url: str,

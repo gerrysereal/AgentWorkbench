@@ -233,6 +233,15 @@ Lakukan authenticated security audit pada https://<DOMAIN_TARGET>/ dengan fokus:
 
 ## Riwayat Pengembangan (Changelog)
 
+### v2.11 — Token Optimization
+
+- **Intelligent Model Router**: pemilihan tier model (`offensive`/`code`/`worker`/`fast`) berbasis domain, mode, dan sinyal kompleksitas tugas (panjang teks, konteks, marker kode, kata kunci keamanan); keputusan routing tersedia di respons/SSE.
+- **Context compression & pruning**: kompresi deterministik konteks (`CONTEXT_MAX_CHARS`) dan pemangkasan riwayat per budget karakter agar hemat token tanpa kehilangan pesan terbaru.
+- **Semantic cache dengan tenant isolation**: jawaban disimpan di `semantic_cache` (pgvector) dengan scope `owner_id + domain + mode`, threshold kemiripan, TTL, dan penghitung hit; hanya untuk jalur advisory tanpa tool/kredensial.
+- **Tool output compression**: output tool MCP dikompres (ANSI/kontrol dihapus, duplikat berurutan dihapus, pangkas head+tail) sebelum masuk konteks LLM.
+- **Quality evaluation**: `gateway/benchmark.py` mengevaluasi akurasi router heuristik terhadap dataset internal (7/7 benar) dan opsi `--live`.
+- **Cost tracking**: estimasi biaya USD per event LLM via `MODEL_PRICING_JSON`, termasuk jumlah attempt dan status fallback model (`cost_usd`, `attempt`, `fallback_used`).
+
 ### v2.10 — Reliability & Usage Accounting
 
 - Atomic budget reservation (`reserve_tokens`/`settle_tokens`) di Redis mencegah run paralel melewati kuota token harian; sisa reservasi dilepas, kelebihan usage ditagihkan saat settle.

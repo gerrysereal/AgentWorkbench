@@ -43,6 +43,7 @@ from db_policy import validate_ddl_proposal
 from devsecops import run_full_audit, run_gitleaks, run_sast_patterns, run_trivy
 from auth_vault import exchange_login_to_vault, revoke_ephemeral_auth, store_ephemeral_auth
 from web_scanner import audit_web_target_async, probe_web_endpoint_async, run_nuclei_scan_async
+from tool_output import compress_tool_output
 
 MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
@@ -237,7 +238,10 @@ async def get_container_logs(container_name: str, tail: int = 80) -> str:
 @devsecops_mcp.tool()
 async def run_security_audit(subpath: str = ".") -> str:
     """Jalankan audit keamanan gabungan (Gitleaks + Trivy + SAST) pada /workspace."""
-    return await run_full_audit(subpath=subpath, workspace_root_str=str(WORKSPACE_ROOT))
+    return compress_tool_output(
+        await run_full_audit(subpath=subpath, workspace_root_str=str(WORKSPACE_ROOT)),
+        max_chars=6000,
+    )
 
 
 @database_mcp.tool()
@@ -473,7 +477,10 @@ async def list_repo_files(repo_url: str, subdir: str = "", max_files: int = 80) 
             files.append(str(f.relative_to(repo_root)))
             if len(files) >= cap:
                 break
-    return f"Repo `{owner}/{repo}` ({len(files)} file ditampilkan):\n" + "\n".join(files)
+    return compress_tool_output(
+        f"Repo `{owner}/{repo}` ({len(files)} file ditampilkan):\n" + "\n".join(files),
+        max_chars=4000,
+    )
 
 
 @devsecops_sandbox_mcp.tool()
@@ -510,7 +517,10 @@ async def search_repo_code(repo_url: str, pattern: str, max_matches: int = 25) -
     hits = await asyncio.to_thread(_search_sync)
     if not hits:
         return f"Tidak ditemukan kecocokan untuk `{pattern}` di `{owner}/{repo}`."
-    return f"Hasil pencarian `{pattern}` di `{owner}/{repo}` ({len(hits)} match):\n" + "\n".join(hits)
+    return compress_tool_output(
+        f"Hasil pencarian `{pattern}` di `{owner}/{repo}` ({len(hits)} match):\n" + "\n".join(hits),
+        max_chars=4000,
+    )
 
 
 @devsecops_sandbox_mcp.tool()
@@ -528,33 +538,46 @@ async def read_repo_file(repo_url: str, file_path: str, start_line: int = 1, end
     e_line = min(s_line + 149, max(s_line, end_line))
     lines = target.read_text(encoding="utf-8", errors="ignore").splitlines()
     selected = [f"{i}: {lines[i - 1]}" for i in range(s_line, min(e_line, len(lines)) + 1)]
-    return f"### `{file_path}` (baris {s_line}-{min(e_line, len(lines))} dari {len(lines)})\n```\n" + "\n".join(selected) + "\n```"
+    return compress_tool_output(
+        f"### `{file_path}` (baris {s_line}-{min(e_line, len(lines))} dari {len(lines)})\n```\n"
+        + "\n".join(selected) + "\n```",
+        max_chars=5000,
+    )
 
 
 @devsecops_sandbox_mcp.tool()
 async def audit_web_target(target_url: str, auth_ref: str = "") -> str:
     """Audit keamanan endpoint website publik (anti-SSRF): TLS, CSP parser, security headers, cookies, CORS, sensitive paths, 10 JS chunks & auto-probe API routes. Teruskan handle auth_ref (cred_*) jika tersedia di konteks."""
-    return await audit_web_target_async(target_url, auth_ref=auth_ref, owner_id=_ACTOR_CTX.get())
+    return compress_tool_output(
+        await audit_web_target_async(target_url, auth_ref=auth_ref, owner_id=_ACTOR_CTX.get()),
+        max_chars=6800,
+    )
 
 
 @devsecops_sandbox_mcp.tool()
 async def probe_web_endpoint(target_url: str, method: str = "GET", checks: str = "methods,cors,reflection,headers,authz", auth_ref: str = "") -> str:
     """Uji aktif non-destruktif pada endpoint publik tertentu (AuthZ differential check, HTTP methods, CORS, header/cache, input reflection). Teruskan handle auth_ref (cred_*) jika tersedia."""
-    return await probe_web_endpoint_async(
-        target_url, method=method, checks=checks, auth_ref=auth_ref, owner_id=_ACTOR_CTX.get()
+    return compress_tool_output(
+        await probe_web_endpoint_async(
+            target_url, method=method, checks=checks, auth_ref=auth_ref, owner_id=_ACTOR_CTX.get()
+        ),
+        max_chars=3400,
     )
 
 
 @devsecops_sandbox_mcp.tool()
 async def run_nuclei_scan(target_url: str, profile: str = "quick") -> str:
     """Jalankan ProjectDiscovery Nuclei secara terkurasi & ringan pada target publik. Profile: 'quick', 'api', atau 'cve'."""
-    return await run_nuclei_scan_async(target_url, profile=profile)
+    return compress_tool_output(
+        await run_nuclei_scan_async(target_url, profile=profile),
+        max_chars=5000,
+    )
 
 
 @database_sandbox_mcp.tool()
 async def validate_sql_schema(sql_text: str) -> str:
     """Validasi skema DDL / SQL milik pengguna secara aman tanpa menyentuh database produksi."""
-    return validate_ddl_proposal(sql_text)
+    return compress_tool_output(validate_ddl_proposal(sql_text), max_chars=4000)
 
 
 MCP_SERVERS = [
