@@ -233,6 +233,16 @@ Lakukan authenticated security audit pada https://<DOMAIN_TARGET>/ dengan fokus:
 
 ## Riwayat Pengembangan (Changelog)
 
+### v2.13 — VS Code API Foundation
+
+- **Models API**: `GET /v1/models` (+ alias `/models`) dan `GET /v1/models/{id}` (OpenAI-style) dari catalog chain terkonfigurasi.
+- **Chat Completions compatibility**: `POST /v1/chat/completions` (non-stream + SSE `chat.completion.chunk` + `[DONE]`), auth via `Authorization: Bearer` atau `X-API-Key`.
+- **Responses compatibility**: `POST /v1/responses` (non-stream + SSE `response.output_text.delta` / `response.completed`).
+- **Agent API**: `GET /v1/agent/runs`, `GET /v1/agent/runs/{id}`, `POST /v1/agent/runs/{id}/cancel` (cancel flag via Redis; dieksekusi pada loop multi-langkah/stream).
+- **Approval API**: `POST/GET /v1/approvals`, `/{id}/approve`, `/{id}/deny`; mode offensive wajib `approval_id` approved (env `APPROVAL_REQUIRED_OFFENSIVE`).
+- **Usage API**: `GET /v1/usage?hours=&user_id=` (token, request, cache hit, biaya, budget).
+- **API key lifecycle**: tabel `gateway_api_keys` + `POST/GET /v1/keys`, `/{id}/rotate`, `DELETE /{id}` (self-service, admin lintas user) memakai hash SHA-256.
+
 ### v2.12 — Agent Runtime Evolution
 
 - **Execution lifecycle**: tabel `agent_runs` mencatat state `planned → executing → completed/failed/cancelled` beserta rencana langkah; `run_id` tersimpan di audit log dan dikembalikan di respons/SSE.

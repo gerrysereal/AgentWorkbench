@@ -7,6 +7,7 @@ import re
 import secrets
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -14,7 +15,7 @@ import asyncpg
 import httpx
 import redis.asyncio as aioredis
 import yaml
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import Body, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -30,6 +31,7 @@ from llm_providers import (
     failure_from,
     provider_kind_of,
 )
+import compat
 from office_rag import build_rag_router, embed_texts, prefetch_office_context
 from optimization import (
     cache_eligible,
@@ -102,6 +104,7 @@ MAX_PLAN_STEPS = int(os.getenv("MAX_PLAN_STEPS", "5"))
 SELF_CHECK_ENABLED = os.getenv("SELF_CHECK_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
 QUALITY_MIN_SCORE = int(os.getenv("QUALITY_MIN_SCORE", "55"))
 MEMORY_MAX_CHARS = int(os.getenv("MEMORY_MAX_CHARS", "2000"))
+APPROVAL_REQUIRED_OFFENSIVE = os.getenv("APPROVAL_REQUIRED_OFFENSIVE", "true").strip().lower() in ("1", "true", "yes", "on")
 
 _AGENT_SIG = inspect.signature(Agent.__init__).parameters
 _SUPPORTS_INSTRUCTIONS = "instructions" in _AGENT_SIG
@@ -477,6 +480,22 @@ async def _init_gateway_tables() -> None:
                 content TEXT NOT NULL,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY (owner_id, domain, key)
+            )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_approvals (
+                approval_id TEXT PRIMARY KEY,
+                actor_id TEXT NOT NULL,
+                domain TEXT,
+                mode TEXT NOT NULL,
+                target TEXT,
+                reason TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                expires_at TIMESTAMPTZ NOT NULL,
+                decided_at TIMESTAMPTZ
             )
             """
         )
@@ -879,6 +898,8 @@ async def _execute_plan_steps(
     memory_block = await _load_memory_block(actor, domain)
 
     for step in steps:
+        if await _is_cancelled(run_id):
+            raise RunCancelled("Run dibatalkan oleh operator.")
         if on_step is not None:
             await on_step(step)
         step_prompt = (f"{memory_block}\n\n" if memory_block else "") + (
@@ -1121,6 +1142,36 @@ class AgentRunRequest(BaseModel):
     auth_header: str = Field(default="", max_length=4000)
     login_url: str = Field(default="", max_length=500)
     login_payload: str = Field(default="", max_length=2000)
+    approval_id: str = Field(default="", max_length=80)
+
+
+class ChatMessage(BaseModel):
+    role: str = "user"
+    content: Any = ""
+
+
+class ChatCompletionRequest(BaseModel):
+    model: Optional[str] = None
+    messages: list[ChatMessage] = Field(default_factory=list)
+    stream: bool = False
+    max_tokens: Optional[int] = Field(default=None, ge=1, le=32000)
+    temperature: Optional[float] = None
+    user: Optional[str] = None
+
+
+class ResponsesRequest(BaseModel):
+    model: Optional[str] = None
+    input: Any = ""
+    stream: bool = False
+    max_output_tokens: Optional[int] = Field(default=None, ge=1, le=32000)
+    instructions: Optional[str] = None
+
+
+class ApprovalCreateRequest(BaseModel):
+    domain: Optional[str] = None
+    mode: str = "offensive"
+    target: str = Field(default="", max_length=500)
+    reason: str = Field(default="", max_length=500)
 
 
 @app.get("/health")
@@ -1194,6 +1245,505 @@ async def ready():
         {"ready": ok, "version": APP_VERSION, "checks": checks},
         status_code=200 if ok else 503,
     )
+
+
+# ---- VS Code / [OI] compatibility API (Phase 5) ----
+
+class RunCancelled(RuntimeError):
+    """Run dibatalkan oleh operator via /v1/agent/runs/{id}/cancel."""
+
+
+def _api_key_from(request: Request, x_api_key: Optional[str]) -> Optional[str]:
+    return compat.extract_api_key(request.headers.get("authorization"), x_api_key)
+
+
+def _model_catalog_entries() -> list[tuple[str, str]]:
+    seen: dict[str, str] = {}
+    for chain in (ROUTER_CHAIN, WORKER_CHAIN, FAST_CHAIN, CODE_CHAIN, OFFENSIVE_CHAIN):
+        for spec in chain:
+            provider, model = llm_registry.split_spec(spec)
+            if model and model not in seen:
+                seen[model] = provider
+    for name in llm_registry.providers:
+        seen.setdefault(name, name)
+    return sorted(seen.items())
+
+
+def _resolve_model_spec(requested: Optional[str]) -> str:
+    req = (requested or "").strip()
+    if not req:
+        return FAST_CHAIN[0]
+    aliases = {
+        "router": ROUTER_CHAIN[0], "worker": WORKER_CHAIN[0],
+        "fast": FAST_CHAIN[0], "code": CODE_CHAIN[0], "offensive": OFFENSIVE_CHAIN[0],
+    }
+    if req.lower() in aliases:
+        return aliases[req.lower()]
+    for chain in (ROUTER_CHAIN, WORKER_CHAIN, FAST_CHAIN, CODE_CHAIN, OFFENSIVE_CHAIN):
+        for spec in chain:
+            if llm_registry.split_spec(spec)[1] == req:
+                return spec
+    return req  # fallback: dibangun via provider default
+
+
+def _history_messages(history_turns: list[tuple[str, str]]) -> list[ModelMessage]:
+    msgs: list[ModelMessage] = []
+    for role, content in history_turns or []:
+        if not content:
+            continue
+        if role == "user":
+            msgs.append(ModelRequest(parts=[UserPromptPart(content=content[:4000])]))
+        else:
+            msgs.append(ModelResponse(parts=[TextPart(content=content[:8000])]))
+    return msgs
+
+
+async def _is_cancelled(run_id: Optional[str]) -> bool:
+    if not run_id or not redis_client:
+        return False
+    try:
+        return bool(await redis_client.get(f"cancel:run:{run_id}"))
+    except Exception:
+        return False
+
+
+async def _approval_ok(actor: AuthenticatedActor, approval_id: str, mode: str) -> bool:
+    if not APPROVAL_REQUIRED_OFFENSIVE or mode != "offensive":
+        return True
+    if not approval_id or not db_pool:
+        return False
+    try:
+        async with db_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT actor_id, status, mode, expires_at FROM agent_approvals WHERE approval_id=$1",
+                approval_id,
+            )
+    except Exception:
+        return False
+    if not row:
+        return False
+    if row["actor_id"] != actor.user_id or row["status"] != "approved" or row["mode"] != mode:
+        return False
+    return row["expires_at"] > datetime.now(timezone.utc)
+
+
+async def _compat_generate(
+    actor: AuthenticatedActor,
+    *,
+    model_spec: str,
+    system_prompt: str,
+    task: str,
+    history_turns: list[tuple[str, str]],
+    max_tokens: int,
+    session_id: str,
+    domain: str = "code",
+) -> dict[str, Any]:
+    """Eksekusi single-shot untuk endpoint [OI]-compatible (chat/responses)."""
+    started = time.perf_counter()
+    reserved = await tenant_manager.reserve_tokens(actor, max_tokens)
+    model = llm_registry.build(model_spec) if model_spec else fast_model
+    requested = llm_registry.split_spec(model_spec)[1] if model_spec else FAST_CHAIN[0]
+    prompt = (system_prompt or "Anda adalah asisten yang ringkas dan akurat.").rstrip() + STATIC_SECURITY_FOOTER
+    agent = _make_agent(model, prompt)
+    hist = _history_messages(history_turns)
+    try:
+        result = await asyncio.wait_for(
+            agent.run(task, message_history=hist, model_settings={"max_tokens": max_tokens}),
+            timeout=AGENT_RUN_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        await tenant_manager.settle_tokens(actor, reserved, None)
+        raise HTTPException(status_code=504, detail="Batas waktu eksekusi tercapai.")
+    except GatewayModelError as e:
+        await tenant_manager.settle_tokens(actor, reserved, None)
+        raise HTTPException(status_code=502, detail=str(e))
+    content = str(result.output)
+    in_tok, out_tok, tot_tok, reasoning_tok = _extract_usage(result.usage())
+    used_model = _resolved_model_name(result, requested)
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    cost_usd, attempt, used_fallback = _cost_and_fallback(used_model, [model_spec], in_tok, out_tok)
+    budget = await tenant_manager.settle_tokens(actor, reserved, tot_tok)
+    await _log_llm_usage(
+        actor=actor, stage="compat", domain=domain, session_id=session_id,
+        model_used=used_model, in_tok=in_tok, out_tok=out_tok,
+        reasoning_tok=reasoning_tok, total_tok=tot_tok,
+        cost_usd=cost_usd, attempt=attempt, fallback_used=used_fallback,
+    )
+    await _log_audit(
+        actor=actor, session_id=session_id, domain=domain, execution_path="compat",
+        model_used=used_model, task=task, status="ok", http_status=200,
+        latency_ms=latency_ms, in_tok=in_tok, out_tok=out_tok, total_tok=tot_tok,
+        cost_usd=cost_usd,
+    )
+    return {
+        "content": content, "model": used_model,
+        "in_tok": in_tok, "out_tok": out_tok, "tot_tok": tot_tok,
+        "budget": budget, "latency_ms": latency_ms,
+    }
+
+
+def _sse_data(obj: Any) -> str:
+    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+
+def _sse_event(name: str, obj: Any) -> str:
+    return f"event: {name}\ndata: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+
+async def _chat_stream_gen(
+    actor: AuthenticatedActor,
+    *,
+    model_spec: str,
+    system_prompt: str,
+    task: str,
+    history_turns: list[tuple[str, str]],
+    max_tokens: int,
+    session_id: str,
+    cid: str,
+):
+    reserved = 0
+    requested = llm_registry.split_spec(model_spec)[1] if model_spec else FAST_CHAIN[0]
+    used_model = requested
+    try:
+        reserved = await tenant_manager.reserve_tokens(actor, max_tokens)
+        model = llm_registry.build(model_spec) if model_spec else fast_model
+        prompt = (system_prompt or "Anda adalah asisten yang ringkas dan akurat.").rstrip() + STATIC_SECURITY_FOOTER
+        agent = _make_agent(model, prompt)
+        hist = _history_messages(history_turns)
+        chunks: list[str] = []
+        in_tok = out_tok = tot_tok = reasoning_tok = 0
+        async with agent.run_stream(task, message_history=hist, model_settings={"max_tokens": max_tokens}) as stream:
+            async for delta in stream.stream_text(delta=True):
+                if delta:
+                    chunks.append(delta)
+                    yield _sse_data(compat.chat_stream_chunk(cid, requested, delta))
+            in_tok, out_tok, tot_tok, reasoning_tok = _extract_usage(stream.usage())
+            used_model = _resolved_model_name(stream, requested)
+        budget = await tenant_manager.settle_tokens(actor, reserved, tot_tok)
+        await _log_llm_usage(
+            actor=actor, stage="compat_stream", domain="code", session_id=session_id,
+            model_used=used_model, in_tok=in_tok, out_tok=out_tok,
+            reasoning_tok=reasoning_tok, total_tok=tot_tok,
+        )
+        await _log_audit(
+            actor=actor, session_id=session_id, domain="code", execution_path="compat_stream",
+            model_used=used_model, task=task, status="ok", http_status=200,
+            latency_ms=0, in_tok=in_tok, out_tok=out_tok, total_tok=tot_tok,
+        )
+        yield _sse_data(compat.chat_stream_chunk(cid, used_model, "", "stop"))
+        yield _sse_data({"budget": budget})
+        yield "data: [DONE]\n\n"
+    except Exception as e:
+        await tenant_manager.settle_tokens(actor, reserved, None)
+        yield _sse_data({"error": {"message": str(e)[:400], "type": "gateway_error"}})
+        yield "data: [DONE]\n\n"
+
+
+async def _responses_stream_gen(
+    actor: AuthenticatedActor,
+    *,
+    model_spec: str,
+    system_prompt: str,
+    task: str,
+    history_turns: list[tuple[str, str]],
+    max_tokens: int,
+    session_id: str,
+    cid: str,
+):
+    requested = llm_registry.split_spec(model_spec)[1] if model_spec else FAST_CHAIN[0]
+    used_model = requested
+    reserved = 0
+    try:
+        reserved = await tenant_manager.reserve_tokens(actor, max_tokens)
+        model = llm_registry.build(model_spec) if model_spec else fast_model
+        prompt = (system_prompt or "Anda adalah asisten yang ringkas dan akurat.").rstrip() + STATIC_SECURITY_FOOTER
+        agent = _make_agent(model, prompt)
+        hist = _history_messages(history_turns)
+        chunks: list[str] = []
+        in_tok = out_tok = tot_tok = reasoning_tok = 0
+        async with agent.run_stream(task, message_history=hist, model_settings={"max_tokens": max_tokens}) as stream:
+            async for delta in stream.stream_text(delta=True):
+                if delta:
+                    chunks.append(delta)
+                    ev = compat.responses_delta_event(cid, delta)
+                    yield _sse_event(ev["type"], ev)
+            in_tok, out_tok, tot_tok, reasoning_tok = _extract_usage(stream.usage())
+            used_model = _resolved_model_name(stream, requested)
+        await tenant_manager.settle_tokens(actor, reserved, tot_tok)
+        await _log_llm_usage(
+            actor=actor, stage="compat_stream", domain="code", session_id=session_id,
+            model_used=used_model, in_tok=in_tok, out_tok=out_tok,
+            reasoning_tok=reasoning_tok, total_tok=tot_tok,
+        )
+        ev = compat.responses_completed_event(cid, used_model, "".join(chunks))
+        yield _sse_event(ev["type"], ev)
+    except Exception as e:
+        await tenant_manager.settle_tokens(actor, reserved, None)
+        yield _sse_event("error", {"type": "error", "message": str(e)[:400]})
+
+
+@app.get("/v1/models")
+@app.get("/models")
+async def list_models(request: Request, x_api_key: Optional[str] = Header(default=None)):
+    await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    return compat.model_catalog_payload(_model_catalog_entries())
+
+
+@app.get("/v1/models/{model_id}")
+async def get_model(model_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    entries = dict(_model_catalog_entries())
+    if model_id not in entries:
+        raise HTTPException(status_code=404, detail=f"Model '{model_id}' tidak ditemukan.")
+    return {"id": model_id, "object": "model", "created": int(time.time()), "owned_by": entries[model_id]}
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(
+    req: ChatCompletionRequest,
+    request: Request,
+    x_api_key: Optional[str] = Header(default=None),
+):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    await tenant_manager.enforce_rate_and_budget(actor)
+    if not req.messages:
+        raise HTTPException(status_code=400, detail="messages wajib diisi.")
+    system_prompt, task, history = compat.build_task([m.model_dump() for m in req.messages])
+    if not task.strip():
+        raise HTTPException(status_code=400, detail="Pesan user terakhir kosong.")
+    spec = _resolve_model_spec(req.model)
+    max_tokens = req.max_tokens or 1024
+    cid = f"chatcmpl_{secrets.token_hex(8)}"
+    session_id = f"compat-{actor.user_id}"
+    if req.stream:
+        return StreamingResponse(
+            _chat_stream_gen(
+                actor, model_spec=spec, system_prompt=system_prompt, task=task,
+                history_turns=history, max_tokens=max_tokens, session_id=session_id, cid=cid,
+            ),
+            media_type="text/event-stream",
+        )
+    res = await _compat_generate(
+        actor, model_spec=spec, system_prompt=system_prompt, task=task,
+        history_turns=history, max_tokens=max_tokens, session_id=session_id,
+    )
+    return compat.chat_completion_payload(
+        cid, res["model"], res["content"], res["in_tok"], res["out_tok"], res["tot_tok"]
+    )
+
+
+@app.post("/v1/responses")
+async def responses_api(
+    req: ResponsesRequest,
+    request: Request,
+    x_api_key: Optional[str] = Header(default=None),
+):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    await tenant_manager.enforce_rate_and_budget(actor)
+    task = compat.responses_input_to_text(req.input)
+    if not task.strip():
+        raise HTTPException(status_code=400, detail="input tidak boleh kosong.")
+    spec = _resolve_model_spec(req.model)
+    max_tokens = req.max_output_tokens or 1024
+    cid = f"resp_{secrets.token_hex(8)}"
+    session_id = f"compat-{actor.user_id}"
+    system_prompt = (req.instructions or "").strip()
+    if req.stream:
+        return StreamingResponse(
+            _responses_stream_gen(
+                actor, model_spec=spec, system_prompt=system_prompt, task=task,
+                history_turns=[], max_tokens=max_tokens, session_id=session_id, cid=cid,
+            ),
+            media_type="text/event-stream",
+        )
+    res = await _compat_generate(
+        actor, model_spec=spec, system_prompt=system_prompt, task=task,
+        history_turns=[], max_tokens=max_tokens, session_id=session_id,
+    )
+    usage = {"input_tokens": res["in_tok"], "output_tokens": res["out_tok"], "total_tokens": res["tot_tok"]}
+    return compat.responses_payload(cid, res["model"], res["content"], usage)
+
+
+@app.get("/v1/agent/runs")
+async def list_runs(request: Request, limit: int = 20, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    if not db_pool:
+        return {"runs": []}
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT run_id, session_id, domain, mode, plan, state, error_detail, started_at, updated_at
+            FROM agent_runs WHERE actor_id = $1 ORDER BY started_at DESC LIMIT $2
+            """,
+            actor.user_id, max(1, min(int(limit), 100)),
+        )
+    return {
+        "runs": [
+            {
+                "run_id": r["run_id"], "session_id": r["session_id"], "domain": r["domain"],
+                "mode": r["mode"], "plan": r["plan"], "state": r["state"], "error_detail": r["error_detail"],
+                "started_at": r["started_at"].isoformat() if r["started_at"] else None,
+                "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
+            }
+            for r in rows
+        ]
+    }
+
+
+@app.get("/v1/agent/runs/{run_id}")
+async def get_run(run_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    if not db_pool:
+        raise HTTPException(status_code=404, detail="Run tidak ditemukan.")
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM agent_runs WHERE run_id = $1", run_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Run tidak ditemukan.")
+    if row["actor_id"] != actor.user_id and actor.role != "admin":
+        raise HTTPException(status_code=403, detail="Tidak diizinkan mengakses run user lain.")
+    return {
+        "run_id": row["run_id"], "actor_id": row["actor_id"], "session_id": row["session_id"],
+        "domain": row["domain"], "mode": row["mode"], "plan": row["plan"], "state": row["state"],
+        "error_detail": row["error_detail"],
+        "started_at": row["started_at"].isoformat() if row["started_at"] else None,
+        "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+    }
+
+
+@app.post("/v1/agent/runs/{run_id}/cancel")
+async def cancel_run(run_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    if db_pool:
+        async with db_pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT actor_id FROM agent_runs WHERE run_id = $1", run_id)
+            if row and row["actor_id"] != actor.user_id and actor.role != "admin":
+                raise HTTPException(status_code=403, detail="Tidak diizinkan membatalkan run user lain.")
+    if redis_client:
+        try:
+            await redis_client.set(f"cancel:run:{run_id}", "1", ex=300)
+        except Exception:
+            pass
+    return {"cancelled": True, "run_id": run_id}
+
+
+@app.post("/v1/approvals")
+async def create_approval(req: ApprovalCreateRequest, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    if not db_pool:
+        raise HTTPException(status_code=503, detail="Database belum siap.")
+    aid = f"apr_{secrets.token_hex(8)}"
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO agent_approvals (approval_id, actor_id, domain, mode, target, reason, status, expires_at)
+            VALUES ($1,$2,$3,$4,$5,$6,'pending', NOW() + make_interval(secs => 300))
+            """,
+            aid, actor.user_id, (req.domain or "").strip().lower(), req.mode, req.target.strip(), req.reason.strip(),
+        )
+    return {"approval_id": aid, "status": "pending", "expires_in": 300, "mode": req.mode, "domain": req.domain, "target": req.target}
+
+
+@app.get("/v1/approvals")
+async def list_approvals(request: Request, status: Optional[str] = None, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    if not db_pool:
+        return {"approvals": []}
+    query = "SELECT approval_id, actor_id, domain, mode, target, reason, status, created_at, expires_at, decided_at FROM agent_approvals"
+    params: list = []
+    if actor.role != "admin":
+        query += " WHERE actor_id = $1"
+        params.append(actor.user_id)
+        if status:
+            query += " AND status = $2"
+            params.append(status)
+    elif status:
+        query += " WHERE status = $1"
+        params.append(status)
+    query += " ORDER BY created_at DESC LIMIT 100"
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(query, *params)
+    return {
+        "approvals": [
+            {
+                "approval_id": r["approval_id"], "actor_id": r["actor_id"], "domain": r["domain"],
+                "mode": r["mode"], "target": r["target"], "reason": r["reason"], "status": r["status"],
+                "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+                "expires_at": r["expires_at"].isoformat() if r["expires_at"] else None,
+                "decided_at": r["decided_at"].isoformat() if r["decided_at"] else None,
+            }
+            for r in rows
+        ]
+    }
+
+
+async def _decide_approval(approval_id: str, actor: AuthenticatedActor, decision: str) -> dict:
+    if not db_pool:
+        raise HTTPException(status_code=503, detail="Database belum siap.")
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT actor_id, status, expires_at FROM agent_approvals WHERE approval_id = $1", approval_id
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="Approval tidak ditemukan.")
+        if row["actor_id"] != actor.user_id and actor.role != "admin":
+            raise HTTPException(status_code=403, detail="Tidak diizinkan memutuskan approval user lain.")
+        if row["status"] != "pending":
+            raise HTTPException(status_code=409, detail=f"Approval sudah {row['status']}.")
+        if row["expires_at"] and row["expires_at"] <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=410, detail="Approval sudah kedaluwarsa.")
+        await conn.execute(
+            "UPDATE agent_approvals SET status=$1, decided_at=NOW() WHERE approval_id=$2",
+            decision, approval_id,
+        )
+    return {"approval_id": approval_id, "status": decision}
+
+
+@app.post("/v1/approvals/{approval_id}/approve")
+async def approve(approval_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    return await _decide_approval(approval_id, actor, "approved")
+
+
+@app.post("/v1/approvals/{approval_id}/deny")
+async def deny(approval_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    return await _decide_approval(approval_id, actor, "denied")
+
+
+@app.get("/v1/usage")
+async def usage_api(request: Request, hours: int = 24, user_id: Optional[str] = None, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    target = (user_id or actor.user_id).strip().lower()
+    if target != actor.user_id and actor.role != "admin":
+        raise HTTPException(status_code=403, detail="Hanya admin yang dapat melihat usage user lain.")
+    window = max(1, min(int(hours), 720))
+    if not db_pool:
+        return {
+            **compat.usage_payload(input_tokens=0, output_tokens=0, total_tokens=0, requests=0, cache_hits=0, cost_usd=0.0),
+            "user_id": target, "window_hours": window, "budget": {},
+        }
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT COALESCE(SUM(input_tokens),0) AS i, COALESCE(SUM(output_tokens),0) AS o,
+                   COALESCE(SUM(total_tokens),0) AS t, COUNT(*) AS req, COALESCE(SUM(cost_usd),0) AS cost
+            FROM llm_usage_events
+            WHERE actor_id = $1 AND created_at >= NOW() - make_interval(hours => $2::int)
+            """,
+            target, window,
+        )
+        cache_hits = await conn.fetchval(
+            "SELECT COUNT(*) FROM agent_audit_logs WHERE actor_id=$1 AND status='cache_hit' AND created_at >= NOW() - make_interval(hours => $2::int)",
+            target, window,
+        )
+    budget = await tenant_manager.get_budget_status(actor) if target == actor.user_id else {}
+    return {
+        **compat.usage_payload(
+            input_tokens=int(row["i"]), output_tokens=int(row["o"]), total_tokens=int(row["t"]),
+            requests=int(row["req"]), cache_hits=int(cache_hits or 0), cost_usd=float(row["cost"]),
+        ),
+        "user_id": target, "window_hours": window, "budget": budget,
+    }
 
 
 @app.get("/v1/sessions")
@@ -1419,6 +1969,11 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
     await tenant_manager.enforce_rate_and_budget(actor)
     if req.use_tools and not actor.policy.can_use_live_mcp:
         raise HTTPException(status_code=403, detail=f"RBAC ditolak: role '{actor.role}' tidak diizinkan mengaktifkan Live MCP.")
+    if not await _approval_ok(actor, req.approval_id, req.mode):
+        raise HTTPException(
+            status_code=403,
+            detail="Mode offensive memerlukan approval_id berstatus approved (POST /v1/approvals lalu /approve).",
+        )
 
     domain = req.domain or await _route_domain(
         req.task, actor.policy.allowed_domains, actor=actor, session_id=req.session_id
@@ -1470,6 +2025,9 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
     # Planner & task decomposition (Phase 4).
     steps, plan_model = await _plan_task(actor, req, domain)
     run_id = await _create_run(actor, req.session_id, domain, req.mode, [s.title for s in steps])
+    if await _is_cancelled(run_id):
+        await _update_run_state(run_id, "cancelled")
+        raise RunCancelled("Run dibatalkan sebelum eksekusi.")
 
     extra: list[str] = []
     if target_hint:
@@ -1574,6 +2132,16 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
             "steps": len(steps),
             "budget": budget,
         }
+    except RunCancelled as e:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        await tenant_manager.settle_tokens(actor, reserved, None)
+        await _update_run_state(run_id, "cancelled")
+        await _log_audit(
+            actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
+            model_used=model_name, task=req.task, status="cancelled", http_status=409,
+            latency_ms=latency_ms, error_detail=str(e), run_id=run_id,
+        )
+        raise HTTPException(status_code=409, detail=str(e))
     except asyncio.TimeoutError:
         latency_ms = int((time.perf_counter() - started) * 1000)
         await tenant_manager.settle_tokens(actor, reserved, None)
@@ -1632,6 +2200,11 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
     await tenant_manager.enforce_rate_and_budget(actor)
     if req.use_tools and not actor.policy.can_use_live_mcp:
         raise HTTPException(status_code=403, detail=f"RBAC ditolak: role '{actor.role}' tidak diizinkan mengaktifkan Live MCP.")
+    if not await _approval_ok(actor, req.approval_id, req.mode):
+        raise HTTPException(
+            status_code=403,
+            detail="Mode offensive memerlukan approval_id berstatus approved (POST /v1/approvals lalu /approve).",
+        )
 
     def _sse(event: str, data: dict) -> str:
         return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
@@ -1758,6 +2331,8 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
                 async with agent.run_stream(user_prompt, message_history=history, usage_limits=limits, model_settings=settings) as stream_res:
                     async for delta in stream_res.stream_text(delta=True):
                         if delta:
+                            if await _is_cancelled(run_id):
+                                raise RunCancelled("Run dibatalkan oleh operator.")
                             full_chunks.append(delta)
                             yield _sse("delta", {"text": delta})
                     in_tok, out_tok, tot_tok, reasoning_tok = _extract_usage(stream_res.usage())
@@ -1810,6 +2385,10 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
                 "steps": len(steps),
                 "budget": budget,
             })
+        except RunCancelled as e:
+            await tenant_manager.settle_tokens(actor, reserved, None)
+            await _update_run_state(run_id, "cancelled")
+            yield _sse("error", {"status": 409, "detail": str(e)})
         except asyncio.CancelledError:
             # Klien memutus koneksi: catat pembatalan dan lepaskan reservasi.
             try:
@@ -1865,7 +2444,7 @@ if STATIC_WEB_DIR.exists() and (STATIC_WEB_DIR / "index.html").exists():
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
-        if full_path.startswith(("v1/", "health", "docs", "openapi.json")):
+        if full_path.startswith(("v1/", "health", "docs", "openapi.json", "models", "ready")):
             return JSONResponse({"detail": "Not found"}, status_code=404)
         candidate = (STATIC_WEB_DIR / full_path).resolve()
         if full_path and str(candidate).startswith(str(STATIC_WEB_DIR.resolve())) and candidate.is_file():
