@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -38,6 +39,13 @@ from optimization import (
     intelligent_route,
     load_pricing,
     prune_history,
+)
+from runtime import (
+    Step,
+    assess_output_quality,
+    build_memory_block,
+    decompose_heuristic,
+    should_decompose,
 )
 from rbac import AuthenticatedActor, ROLE_POLICIES, enforce_domain_and_mode
 from tenants import TenantManager
@@ -88,6 +96,12 @@ SEMANTIC_CACHE_TTL_SEC = int(os.getenv("SEMANTIC_CACHE_TTL_SEC", "86400"))
 SEMANTIC_CACHE_THRESHOLD = float(os.getenv("SEMANTIC_CACHE_THRESHOLD", "0.06"))
 CONTEXT_MAX_CHARS = int(os.getenv("CONTEXT_MAX_CHARS", "8000"))
 MODEL_PRICING = load_pricing()
+
+# Agent runtime evolution
+MAX_PLAN_STEPS = int(os.getenv("MAX_PLAN_STEPS", "5"))
+SELF_CHECK_ENABLED = os.getenv("SELF_CHECK_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+QUALITY_MIN_SCORE = int(os.getenv("QUALITY_MIN_SCORE", "55"))
+MEMORY_MAX_CHARS = int(os.getenv("MEMORY_MAX_CHARS", "2000"))
 
 _AGENT_SIG = inspect.signature(Agent.__init__).parameters
 _SUPPORTS_INSTRUCTIONS = "instructions" in _AGENT_SIG
@@ -434,6 +448,38 @@ async def _init_gateway_tables() -> None:
             ON semantic_cache (owner_id, domain, mode, expires_at)
             """
         )
+        # Phase 4: execution lifecycle + persistent memory.
+        await conn.execute(
+            "ALTER TABLE agent_audit_logs ADD COLUMN IF NOT EXISTS run_id TEXT"
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_runs (
+                run_id TEXT PRIMARY KEY,
+                actor_id TEXT NOT NULL,
+                session_id TEXT,
+                domain TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                plan JSONB,
+                state TEXT NOT NULL,
+                error_detail TEXT,
+                started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_memory (
+                owner_id TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                key TEXT NOT NULL,
+                content TEXT NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (owner_id, domain, key)
+            )
+            """
+        )
 
 
 async def _load_history(owner_id: str, session_id: str, domain: str) -> list[ModelMessage]:
@@ -510,6 +556,7 @@ async def _log_audit(
     error_detail: Optional[str] = None,
     tool_calls: Optional[list[str]] = None,
     cost_usd: float = 0.0,
+    run_id: Optional[str] = None,
 ) -> None:
     if not db_pool:
         return
@@ -520,8 +567,8 @@ async def _log_audit(
                 INSERT INTO agent_audit_logs
                     (actor_id, role_used, session_id, domain, execution_path, worker_model_used,
                      task_preview, status, http_status, error_detail, latency_ms,
-                     worker_input_tokens, worker_output_tokens, total_tokens, tool_calls, cost_usd)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+                     worker_input_tokens, worker_output_tokens, total_tokens, tool_calls, cost_usd, run_id)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
                 """,
                 actor.user_id,
                 actor.role,
@@ -539,6 +586,7 @@ async def _log_audit(
                 total_tok,
                 json.dumps(tool_calls or []),
                 cost_usd,
+                run_id,
             )
     except Exception as e:
         logger.warning("Audit log error: %s", e)
@@ -711,6 +759,207 @@ async def _semantic_cache_store(
         logger.warning("Semantic cache store error: %s", e)
 
 
+# ---- Agent Runtime Evolution (Phase 4) ----
+
+def _new_run_id() -> str:
+    return f"run_{secrets.token_hex(6)}"
+
+
+async def _create_run(actor: AuthenticatedActor, session_id: str, domain: str, mode: str, step_titles: list[str]) -> str:
+    run_id = _new_run_id()
+    if not db_pool:
+        return run_id
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO agent_runs (run_id, actor_id, session_id, domain, mode, plan, state)
+                VALUES ($1,$2,$3,$4,$5,$6,'planned')
+                """,
+                run_id, actor.user_id, session_id, domain, mode, json.dumps(step_titles),
+            )
+    except Exception as e:
+        logger.warning("create_run error: %s", e)
+    return run_id
+
+
+async def _update_run_state(run_id: Optional[str], state: str, error: Optional[str] = None) -> None:
+    if not db_pool or not run_id:
+        return
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE agent_runs SET state=$1, error_detail=$2, updated_at=NOW() WHERE run_id=$3",
+                state, error, run_id,
+            )
+    except Exception as e:
+        logger.warning("update_run_state error: %s", e)
+
+
+async def _load_memory_block(actor: AuthenticatedActor, domain: str) -> str:
+    """Persistent memory lintas sesi milik tenant (scope domain + global)."""
+    if not db_pool:
+        return ""
+    try:
+        async with db_pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT key, content FROM agent_memory
+                WHERE owner_id = $1 AND (domain = $2 OR domain = 'global')
+                ORDER BY updated_at DESC
+                LIMIT 20
+                """,
+                actor.user_id, domain,
+            )
+        return build_memory_block([(r["key"], r["content"]) for r in rows], MEMORY_MAX_CHARS)
+    except Exception as e:
+        logger.warning("memory load error: %s", e)
+        return ""
+
+
+PLANNER_INSTRUCTIONS = (
+    "Anda adalah perencana tugas. Pecah tugas berikut menjadi 2-5 langkah berurutan yang konkret. "
+    "Jawab HANYA JSON array of strings, masing-masing satu langkah singkat. "
+    "Tanpa penjelasan, tanpa markdown. "
+    "Contoh: [\"Analisis struktur database\", \"Tulis DDL tabel baru\", \"Tambahkan index FK\"]"
+)
+
+
+async def _plan_task(actor: AuthenticatedActor, req: "AgentRunRequest", domain: str) -> tuple[list[Step], Optional[str]]:
+    """Planner: dekomposisi LLM bila tugas multi-langkah; fallback heuristik offline."""
+    if not should_decompose(req.mode, req.task):
+        return [Step(0, req.task.strip()[:80], req.task)], None
+    try:
+        planner = _make_agent(fast_model, PLANNER_INSTRUCTIONS)
+        res = await asyncio.wait_for(
+            planner.run(req.task[:1200], model_settings={"max_tokens": 300}),
+            timeout=30,
+        )
+        raw = str(res.output).strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list) or not parsed:
+            raise ValueError("bukan list")
+        steps = [Step(i, str(s)[:120], str(s)) for i, s in enumerate(parsed[:MAX_PLAN_STEPS]) if str(s).strip()]
+        if not steps:
+            raise ValueError("kosong")
+        p_in, p_out, p_tot, p_reason = _extract_usage(res.usage())
+        await _log_llm_usage(
+            actor=actor, stage="planner", domain=domain, session_id=req.session_id,
+            model_used=_resolved_model_name(res, FAST_CHAIN[0]),
+            in_tok=p_in, out_tok=p_out, reasoning_tok=p_reason, total_tok=p_tot,
+        )
+        return steps, _resolved_model_name(res, FAST_CHAIN[0])
+    except Exception as e:
+        logger.warning("Planner LLM gagal, fallback heuristik: %s", e)
+        return decompose_heuristic(req.task, MAX_PLAN_STEPS), None
+
+
+async def _execute_plan_steps(
+    *,
+    actor: AuthenticatedActor,
+    req: "AgentRunRequest",
+    domain: str,
+    system_prompt: str,
+    mcp: Optional[MCPServerStreamableHTTP],
+    limits: UsageLimits,
+    settings: dict,
+    model: Any,
+    model_name: str,
+    steps: list[Step],
+    run_id: Optional[str] = None,
+    on_step=None,
+) -> dict:
+    """Eksekusi multi-langkah terbatas: retry 1x, self-check kualitas, agregasi usage."""
+    await _update_run_state(run_id, "executing")
+    all_tool_calls: list[str] = []
+    texts: list[str] = []
+    tot_in = tot_out = tot_tok = tot_reason = 0
+    recovered = False
+    memory_block = await _load_memory_block(actor, domain)
+
+    for step in steps:
+        if on_step is not None:
+            await on_step(step)
+        step_prompt = (f"{memory_block}\n\n" if memory_block else "") + (
+            f"<original_task>\n{req.task}\n</original_task>\n"
+            f"<plan_step index=\"{step.index + 1}\" total=\"{len(steps)}\">\n{step.prompt}\n</plan_step>\n"
+            "Kerjakan langkah ini saja secara ringkas dan padat."
+        )
+        agent = _make_agent(model, system_prompt, mcp)
+        result = None
+        for attempt in (1, 2):
+            try:
+                if mcp:
+                    async with agent:
+                        result = await asyncio.wait_for(
+                            agent.run(step_prompt, usage_limits=limits, model_settings=settings),
+                            timeout=AGENT_RUN_TIMEOUT,
+                        )
+                else:
+                    result = await asyncio.wait_for(
+                        agent.run(step_prompt, usage_limits=limits, model_settings=settings),
+                        timeout=AGENT_RUN_TIMEOUT,
+                    )
+                break
+            except GatewayModelError:
+                if attempt == 1:
+                    recovered = True  # recovery: coba ulang sekali
+                    continue
+                raise
+        if result is None:
+            raise GatewayModelError("Langkah tidak menghasilkan output.")
+
+        text = str(result.output)
+        if SELF_CHECK_ENABLED:
+            score, issues = assess_output_quality(text)
+            if score < QUALITY_MIN_SCORE:
+                corrective = step_prompt + (
+                    f"\nCatatan: jawaban sebelumnya bermasalah ({'; '.join(issues)}). "
+                    "Perbaiki dan jawab ulang langkah ini secara lengkap."
+                )
+                try:
+                    retry_agent = _make_agent(model, system_prompt, mcp)
+                    if mcp:
+                        async with retry_agent:
+                            r2 = await asyncio.wait_for(
+                                retry_agent.run(corrective, usage_limits=limits, model_settings=settings),
+                                timeout=AGENT_RUN_TIMEOUT,
+                            )
+                    else:
+                        r2 = await asyncio.wait_for(
+                            retry_agent.run(corrective, usage_limits=limits, model_settings=settings),
+                            timeout=AGENT_RUN_TIMEOUT,
+                        )
+                    text2 = str(r2.output)
+                    s2, _ = assess_output_quality(text2)
+                    if s2 > score:
+                        text = text2
+                        result = r2
+                        recovered = True
+                except Exception as e:
+                    logger.warning("Self-check retry gagal: %s", e)
+        texts.append(text)
+        s_in, s_out, s_tot, s_reason = _extract_usage(result.usage())
+        tot_in += s_in
+        tot_out += s_out
+        tot_tok += s_tot
+        tot_reason += s_reason
+        all_tool_calls.extend(_extract_tool_calls(result.all_messages()))
+
+    return {
+        "final_text": "\n\n".join(texts),
+        "model_name": model_name,
+        "in_tok": tot_in,
+        "out_tok": tot_out,
+        "tot_tok": tot_tok,
+        "reasoning_tok": tot_reason,
+        "tool_calls": all_tool_calls,
+        "recovered": recovered,
+        "step_count": len(steps),
+    }
+
+
 async def _route_domain(
     task: str,
     allowed: frozenset[str],
@@ -817,6 +1066,7 @@ async def _mint_ephemeral_auth(
     headers = {"Authorization": f"Bearer {MCP_AUTH_TOKEN}"}
     if actor.user_id:
         headers["X-Actor-Id"] = actor.user_id
+    headers["X-Role"] = actor.role
     async with httpx.AsyncClient(timeout=18.0) as client:
         if has_header:
             if not target_url:
@@ -1009,6 +1259,71 @@ async def delete_session(session_id: str, x_api_key: Optional[str] = Header(defa
     return {"deleted": True, "session_id": session_id}
 
 
+class MemoryUpsertRequest(BaseModel):
+    key: str = Field(..., min_length=1, max_length=64)
+    content: str = Field(..., min_length=1, max_length=4000)
+    domain: str = Field(default="global", max_length=32)
+
+
+@app.get("/v1/memory")
+async def list_memory(x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(x_api_key)
+    if not db_pool:
+        return {"memory": []}
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT domain, key, content, updated_at FROM agent_memory WHERE owner_id=$1 ORDER BY updated_at DESC LIMIT 100",
+            actor.user_id,
+        )
+    return {
+        "memory": [
+            {
+                "domain": r["domain"],
+                "key": r["key"],
+                "content": r["content"],
+                "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
+            }
+            for r in rows
+        ]
+    }
+
+
+@app.post("/v1/memory")
+async def upsert_memory(req: MemoryUpsertRequest, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(x_api_key)
+    if not db_pool:
+        raise HTTPException(status_code=503, detail="Database memori belum siap.")
+    domain = req.domain.strip().lower() or "global"
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO agent_memory (owner_id, domain, key, content, updated_at)
+            VALUES ($1,$2,$3,$4, NOW())
+            ON CONFLICT (owner_id, domain, key)
+            DO UPDATE SET content = EXCLUDED.content, updated_at = NOW()
+            """,
+            actor.user_id,
+            domain,
+            req.key.strip().lower(),
+            req.content.strip(),
+        )
+    return {"saved": True, "domain": domain, "key": req.key.strip().lower()}
+
+
+@app.delete("/v1/memory/{key}")
+async def delete_memory(key: str, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(x_api_key)
+    if not db_pool:
+        return {"deleted": False}
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM agent_memory WHERE owner_id=$1 AND key=$2",
+            actor.user_id,
+            key.strip().lower(),
+        )
+    return {"deleted": True, "key": key.strip().lower()}
+
+
 @app.get("/v1/admin/stats")
 async def admin_stats(x_api_key: Optional[str] = Header(default=None)):
     actor = await tenant_manager.authenticate(x_api_key)
@@ -1059,6 +1374,7 @@ def _prepare_execution(
         raise HTTPException(status_code=503, detail="MCP_AUTH_TOKEN belum dikonfigurasi (fail-closed).")
     if actor.user_id:
         headers["X-Actor-Id"] = actor.user_id
+    headers["X-Role"] = actor.role
 
     if req.use_tools:
         mount = "database-meta" if (domain == "database" and actor.policy.db_meta_only) else domain
@@ -1151,6 +1467,10 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
             "budget": await tenant_manager.get_budget_status(actor),
         }
 
+    # Planner & task decomposition (Phase 4).
+    steps, plan_model = await _plan_task(actor, req, domain)
+    run_id = await _create_run(actor, req.session_id, domain, req.mode, [s.title for s in steps])
+
     extra: list[str] = []
     if target_hint:
         extra.append(f"<active_target>{target_hint}</active_target>")
@@ -1169,25 +1489,48 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
         if rag_ctx:
             extra.append(f"<knowledge_base>\n{rag_ctx}\n</knowledge_base>")
 
+    memory_block = await _load_memory_block(actor, domain)
+    if memory_block:
+        extra.append(memory_block)
+
     user_prompt = _build_user_prompt(req, extra)
     agent = _make_agent(model, system_prompt, mcp)
 
     try:
-        if mcp:
-            async with agent:
+        if len(steps) > 1:
+            # Bounded multi-agent execution: worker per langkah dengan recovery & self-check.
+            plan_res = await _execute_plan_steps(
+                actor=actor, req=req, domain=domain, system_prompt=system_prompt,
+                mcp=mcp, limits=limits, settings=settings, model=model, model_name=model_name,
+                steps=steps, run_id=run_id,
+            )
+            output_text = plan_res["final_text"]
+            model_name = plan_res["model_name"]
+            in_tok = plan_res["in_tok"]
+            out_tok = plan_res["out_tok"]
+            tot_tok = plan_res["tot_tok"]
+            reasoning_tok = plan_res["reasoning_tok"]
+            tool_calls = plan_res["tool_calls"]
+            recovered = plan_res["recovered"]
+            await _update_run_state(run_id, "completed")
+        else:
+            if mcp:
+                async with agent:
+                    result = await asyncio.wait_for(
+                        agent.run(user_prompt, message_history=history, usage_limits=limits, model_settings=settings),
+                        timeout=AGENT_RUN_TIMEOUT,
+                    )
+            else:
                 result = await asyncio.wait_for(
                     agent.run(user_prompt, message_history=history, usage_limits=limits, model_settings=settings),
                     timeout=AGENT_RUN_TIMEOUT,
                 )
-        else:
-            result = await asyncio.wait_for(
-                agent.run(user_prompt, message_history=history, usage_limits=limits, model_settings=settings),
-                timeout=AGENT_RUN_TIMEOUT,
-            )
-        output_text = str(result.output)
-        model_name = _resolved_model_name(result, model_name)
-        in_tok, out_tok, tot_tok, reasoning_tok = _extract_usage(result.usage())
-        tool_calls = _extract_tool_calls(result.all_messages())
+            output_text = str(result.output)
+            model_name = _resolved_model_name(result, model_name)
+            in_tok, out_tok, tot_tok, reasoning_tok = _extract_usage(result.usage())
+            tool_calls = _extract_tool_calls(result.all_messages())
+            recovered = False
+            await _update_run_state(run_id, "completed")
         latency_ms = int((time.perf_counter() - started) * 1000)
         cost_usd, attempt, used_fallback = _cost_and_fallback(model_name, used_chain, in_tok, out_tok)
         budget = await tenant_manager.settle_tokens(actor, reserved, tot_tok)
@@ -1202,7 +1545,7 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
             actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
             model_used=model_name, task=req.task, status="ok", http_status=200,
             latency_ms=latency_ms, in_tok=in_tok, out_tok=out_tok, total_tok=tot_tok,
-            tool_calls=tool_calls, cost_usd=cost_usd,
+            tool_calls=tool_calls, cost_usd=cost_usd, run_id=run_id,
         )
         if cache_eligible(domain, req.mode, req.use_tools, auth_ref is not None):
             await _semantic_cache_store(
@@ -1226,34 +1569,43 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
             "tool_calls": tool_calls,
             "cost_usd": cost_usd,
             "fallback": {"used": used_fallback, "attempt": attempt},
+            "recovered": recovered,
+            "run_id": run_id,
+            "steps": len(steps),
             "budget": budget,
         }
     except asyncio.TimeoutError:
         latency_ms = int((time.perf_counter() - started) * 1000)
         await tenant_manager.settle_tokens(actor, reserved, None)
+        await _update_run_state(run_id, "failed", f"timeout {AGENT_RUN_TIMEOUT}s")
         await _log_audit(
             actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
             model_used=model_name, task=req.task, status="timeout", http_status=504,
             latency_ms=latency_ms, error_detail=f"AGENT_RUN_TIMEOUT={AGENT_RUN_TIMEOUT}s",
+            run_id=run_id,
         )
         raise HTTPException(status_code=504, detail="Batas waktu eksekusi agent tercapai.")
     except UsageLimitExceeded as e:
         burned = _extract_burned_tokens(e)
         latency_ms = int((time.perf_counter() - started) * 1000)
         await tenant_manager.settle_tokens(actor, reserved, burned)
+        await _update_run_state(run_id, "failed", f"limit_exceeded: {e}")
         await _log_audit(
             actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
             model_used=model_name, task=req.task, status="limit_exceeded", http_status=429,
             latency_ms=latency_ms, out_tok=burned, total_tok=burned, error_detail=str(e),
+            run_id=run_id,
         )
         raise HTTPException(status_code=429, detail=f"Batas keamanan token/iterasi tercapai: {e}")
     except GatewayModelError as e:
         latency_ms = int((time.perf_counter() - started) * 1000)
         await tenant_manager.settle_tokens(actor, reserved, None)
+        await _update_run_state(run_id, "failed", str(e)[:500])
         await _log_audit(
             actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
             model_used=model_name, task=req.task, status="upstream_error", http_status=502,
             latency_ms=latency_ms, error_detail=str(e)[:2000],
+            run_id=run_id,
         )
         raise HTTPException(status_code=502, detail=str(e))
     except Exception as e:
@@ -1262,10 +1614,12 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
         latency_ms = int((time.perf_counter() - started) * 1000)
         logger.exception("Agent run error")
         await tenant_manager.settle_tokens(actor, reserved, None)
+        await _update_run_state(run_id, "failed", str(friendly)[:500])
         await _log_audit(
             actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
             model_used=model_name, task=req.task, status="error", http_status=502,
             latency_ms=latency_ms, error_detail=str(friendly)[:2000],
+            run_id=run_id,
         )
         raise HTTPException(status_code=502, detail=str(friendly))
     finally:
@@ -1302,6 +1656,9 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
             system_prompt, mcp, exec_path, target_hint, limits = _prepare_execution(actor, req, domain, history)
             reserved = await tenant_manager.reserve_tokens(actor, int(limits.total_tokens_limit or 0))
             yield _sse("lifecycle", {"stage": "budget_reserved", "tokens": reserved})
+            steps, _plan_model = await _plan_task(actor, req, domain)
+            run_id = await _create_run(actor, req.session_id, domain, req.mode, [s.title for s in steps])
+            yield _sse("lifecycle", {"stage": "planned", "steps": len(steps), "run_id": run_id})
             model, model_name, route_decision, used_chain = _select_worker_model(
                 domain, req.mode, req.task, len(req.context_data)
             )
@@ -1380,6 +1737,10 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
                 if rag_ctx:
                     extra.append(f"<knowledge_base>\n{rag_ctx}\n</knowledge_base>")
 
+            memory_block = await _load_memory_block(actor, domain)
+            if memory_block:
+                extra.append(memory_block)
+
             user_prompt = _build_user_prompt(req, extra)
             agent = _make_agent(model, system_prompt, mcp)
 
@@ -1420,8 +1781,9 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
                 actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
                 model_used=model_name, task=req.task, status="ok", http_status=200,
                 latency_ms=latency_ms, in_tok=in_tok, out_tok=out_tok, total_tok=tot_tok,
-                tool_calls=tool_calls, cost_usd=cost_usd,
+                tool_calls=tool_calls, cost_usd=cost_usd, run_id=run_id,
             )
+            await _update_run_state(run_id, "completed")
             if cache_eligible(domain, req.mode, req.use_tools, auth_ref is not None):
                 await _semantic_cache_store(
                     actor, cache_text, domain, req.mode, final_text,
@@ -1443,12 +1805,16 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
                 },
                 "cost_usd": cost_usd,
                 "fallback": {"used": used_fallback, "attempt": attempt},
+                "recovered": False,
+                "run_id": run_id,
+                "steps": len(steps),
                 "budget": budget,
             })
         except asyncio.CancelledError:
             # Klien memutus koneksi: catat pembatalan dan lepaskan reservasi.
             try:
                 await asyncio.shield(tenant_manager.settle_tokens(actor, reserved, None))
+                await asyncio.shield(_update_run_state(run_id, "cancelled"))
                 await asyncio.shield(_log_audit(
                     actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
                     model_used=model_name, task=req.task, status="cancelled", http_status=499,
@@ -1461,6 +1827,7 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
             burned = _extract_burned_tokens(e)
             latency_ms = int((time.perf_counter() - started) * 1000)
             await tenant_manager.settle_tokens(actor, reserved, burned)
+            await _update_run_state(run_id, "failed", f"limit_exceeded: {e}")
             await _log_audit(
                 actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
                 model_used=model_name, task=req.task, status="limit_exceeded", http_status=429,
@@ -1469,6 +1836,7 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
             yield _sse("error", {"status": 429, "detail": f"Batas keamanan token/iterasi tercapai: {e}"})
         except HTTPException as e:
             await tenant_manager.settle_tokens(actor, reserved, None)
+            await _update_run_state(run_id, "failed", str(e.detail)[:500])
             yield _sse("error", {"status": e.status_code, "detail": e.detail})
         except Exception as e:
             # Termasuk FallbackExceptionGroup dari FallbackModel: tampilkan
@@ -1477,6 +1845,7 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
             latency_ms = int((time.perf_counter() - started) * 1000)
             logger.exception("Stream error")
             await tenant_manager.settle_tokens(actor, reserved, None)
+            await _update_run_state(run_id, "failed", str(friendly)[:500])
             await _log_audit(
                 actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
                 model_used=model_name, task=req.task, status="upstream_error", http_status=502,

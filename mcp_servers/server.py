@@ -44,6 +44,7 @@ from devsecops import run_full_audit, run_gitleaks, run_sast_patterns, run_trivy
 from auth_vault import exchange_login_to_vault, revoke_ephemeral_auth, store_ephemeral_auth
 from web_scanner import audit_web_target_async, probe_web_endpoint_async, run_nuclei_scan_async
 from tool_output import compress_tool_output
+from tool_permissions import tool_allowed, deny_message
 
 MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
@@ -54,6 +55,8 @@ EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL", "intfloat/multilingual-e5-sm
 # Identitas pengguna (actor) yang melakukan permintaan MCP; diisi oleh middleware
 # dari header X-Actor-Id yang dikirim agent-gateway untuk binding kepemilikan.
 _ACTOR_CTX: ContextVar[str] = ContextVar("mcp_actor", default="")
+# Role pemanggil (dari header X-Role yang dikirim gateway) untuk tool permission enforcement.
+_ROLE_CTX: ContextVar[str] = ContextVar("mcp_role", default="")
 
 rag_pool: Optional[asyncpg.Pool] = None
 ro_pool: Optional[asyncpg.Pool] = None
@@ -157,11 +160,22 @@ async def auth_middleware(request: Request, call_next):
     if not secrets.compare_digest(auth, expected):
         return JSONResponse({"detail": "Unauthorized MCP hub token"}, status_code=401)
     actor = (request.headers.get("x-actor-id") or "").strip().lower()
+    role = (request.headers.get("x-role") or "").strip().lower()
     token = _ACTOR_CTX.set(actor)
+    role_token = _ROLE_CTX.set(role)
     try:
         return await call_next(request)
     finally:
+        _ROLE_CTX.reset(role_token)
         _ACTOR_CTX.reset(token)
+
+
+def _enforce_tool(tool_name: str) -> str | None:
+    """Kembalikan pesan penolakan bila role pemanggil tidak diizinkan memakai tool."""
+    role = _ROLE_CTX.get() or "viewer"
+    if not tool_allowed(role, tool_name):
+        return deny_message(tool_name, role)
+    return None
 
 
 @app.get("/health")
@@ -203,6 +217,9 @@ def _docker_api_base() -> str:
 @infra_mcp.tool()
 async def list_containers(all_containers: bool = True) -> str:
     """Daftar container Docker pada host melalui docker-proxy."""
+    denied = _enforce_tool("list_containers")
+    if denied:
+        return denied
     url = f"{_docker_api_base()}/containers/json?all={'1' if all_containers else '0'}"
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -222,6 +239,9 @@ async def list_containers(all_containers: bool = True) -> str:
 @infra_mcp.tool()
 async def get_container_logs(container_name: str, tail: int = 80) -> str:
     """Ambil tail log container tertentu secara aman."""
+    denied = _enforce_tool("get_container_logs")
+    if denied:
+        return denied
     safe_tail = max(10, min(tail, 200))
     safe_name = urllib.parse.quote(container_name.strip(), safe="")
     url = f"{_docker_api_base()}/containers/{safe_name}/logs?stdout=1&stderr=1&tail={safe_tail}"
@@ -238,6 +258,9 @@ async def get_container_logs(container_name: str, tail: int = 80) -> str:
 @devsecops_mcp.tool()
 async def run_security_audit(subpath: str = ".") -> str:
     """Jalankan audit keamanan gabungan (Gitleaks + Trivy + SAST) pada /workspace."""
+    denied = _enforce_tool("run_security_audit")
+    if denied:
+        return denied
     return compress_tool_output(
         await run_full_audit(subpath=subpath, workspace_root_str=str(WORKSPACE_ROOT)),
         max_chars=6000,
@@ -247,6 +270,9 @@ async def run_security_audit(subpath: str = ".") -> str:
 @database_mcp.tool()
 async def db_health_overview() -> str:
     """Ringkasan koneksi & ukuran database PostgreSQL."""
+    denied = _enforce_tool("db_health_overview")
+    if denied:
+        return denied
     if not ro_pool:
         return "Read-only DB pool tidak tersedia."
     async with ro_pool.acquire() as conn:
@@ -259,6 +285,9 @@ async def db_health_overview() -> str:
 @database_meta_mcp.tool()
 async def inspect_catalog_metadata(schema_name: str = "public") -> str:
     """Inspeksi metadata tabel & kolom pada schema tertentu."""
+    denied = _enforce_tool("inspect_catalog_metadata")
+    if denied:
+        return denied
     if not ro_pool:
         return "Read-only DB pool tidak tersedia."
     async with ro_pool.acquire() as conn:
@@ -278,6 +307,9 @@ async def inspect_catalog_metadata(schema_name: str = "public") -> str:
 @code_mcp.tool()
 async def list_workspace_files(subdir: str = ".") -> str:
     """Daftar file di /workspace."""
+    denied = _enforce_tool("list_workspace_files")
+    if denied:
+        return denied
     target = (WORKSPACE_ROOT / subdir.lstrip("/")).resolve()
     if not str(target).startswith(str(WORKSPACE_ROOT.resolve())) or not target.exists():
         return "Path tidak valid."
@@ -288,6 +320,9 @@ async def list_workspace_files(subdir: str = ".") -> str:
 @office_mcp.tool()
 async def search_knowledge_base(query: str, owner_id: str = "global", top_k: int = 4) -> str:
     """Cari potongan dokumen knowledge base milik user & global (scope owner diambil dari actor)."""
+    denied = _enforce_tool("search_knowledge_base")
+    if denied:
+        return denied
     actor = _ACTOR_CTX.get()
     if not actor:
         return "Akses RAG ditolak: konteks actor tidak tersedia (fail-closed)."
@@ -442,6 +477,9 @@ async def _ensure_cached_repo(repo_url: str, ref: str = "HEAD") -> tuple[Optiona
 @devsecops_sandbox_mcp.tool()
 async def audit_github_repo(repo_url: str, ref: str = "HEAD") -> str:
     """Audit repo GitHub publik (Gitleaks + Trivy fs + SAST patterns) secara paralel dengan cache 20 menit."""
+    denied = _enforce_tool("audit_github_repo")
+    if denied:
+        return denied
     repo_root, owner, repo, err = await _ensure_cached_repo(repo_url, ref)
     if err or not repo_root:
         return err or "Gagal menyiapkan repo."
@@ -462,6 +500,9 @@ async def audit_github_repo(repo_url: str, ref: str = "HEAD") -> str:
 @devsecops_sandbox_mcp.tool()
 async def list_repo_files(repo_url: str, subdir: str = "", max_files: int = 80) -> str:
     """Daftar file kode dalam repo GitHub publik (cache sandbox) untuk pemetaan analisis kode."""
+    denied = _enforce_tool("list_repo_files")
+    if denied:
+        return denied
     repo_root, owner, repo, err = await _ensure_cached_repo(repo_url)
     if err or not repo_root:
         return err or "Gagal menyiapkan repo."
@@ -486,6 +527,9 @@ async def list_repo_files(repo_url: str, subdir: str = "", max_files: int = 80) 
 @devsecops_sandbox_mcp.tool()
 async def search_repo_code(repo_url: str, pattern: str, max_matches: int = 25) -> str:
     """Cari pola kode/celah (regex) di seluruh source code repo GitHub publik secara hemat token."""
+    denied = _enforce_tool("search_repo_code")
+    if denied:
+        return denied
     repo_root, owner, repo, err = await _ensure_cached_repo(repo_url)
     if err or not repo_root:
         return err or "Gagal menyiapkan repo."
@@ -526,6 +570,9 @@ async def search_repo_code(repo_url: str, pattern: str, max_matches: int = 25) -
 @devsecops_sandbox_mcp.tool()
 async def read_repo_file(repo_url: str, file_path: str, start_line: int = 1, end_line: int = 120) -> str:
     """Baca potongan baris tertentu (maks. 150 baris) dari file di repo GitHub publik untuk code review keamanan."""
+    denied = _enforce_tool("read_repo_file")
+    if denied:
+        return denied
     repo_root, _, _, err = await _ensure_cached_repo(repo_url)
     if err or not repo_root:
         return err or "Gagal menyiapkan repo."
@@ -548,6 +595,9 @@ async def read_repo_file(repo_url: str, file_path: str, start_line: int = 1, end
 @devsecops_sandbox_mcp.tool()
 async def audit_web_target(target_url: str, auth_ref: str = "") -> str:
     """Audit keamanan endpoint website publik (anti-SSRF): TLS, CSP parser, security headers, cookies, CORS, sensitive paths, 10 JS chunks & auto-probe API routes. Teruskan handle auth_ref (cred_*) jika tersedia di konteks."""
+    denied = _enforce_tool("audit_web_target")
+    if denied:
+        return denied
     return compress_tool_output(
         await audit_web_target_async(target_url, auth_ref=auth_ref, owner_id=_ACTOR_CTX.get()),
         max_chars=6800,
@@ -557,6 +607,9 @@ async def audit_web_target(target_url: str, auth_ref: str = "") -> str:
 @devsecops_sandbox_mcp.tool()
 async def probe_web_endpoint(target_url: str, method: str = "GET", checks: str = "methods,cors,reflection,headers,authz", auth_ref: str = "") -> str:
     """Uji aktif non-destruktif pada endpoint publik tertentu (AuthZ differential check, HTTP methods, CORS, header/cache, input reflection). Teruskan handle auth_ref (cred_*) jika tersedia."""
+    denied = _enforce_tool("probe_web_endpoint")
+    if denied:
+        return denied
     return compress_tool_output(
         await probe_web_endpoint_async(
             target_url, method=method, checks=checks, auth_ref=auth_ref, owner_id=_ACTOR_CTX.get()
@@ -568,6 +621,9 @@ async def probe_web_endpoint(target_url: str, method: str = "GET", checks: str =
 @devsecops_sandbox_mcp.tool()
 async def run_nuclei_scan(target_url: str, profile: str = "quick") -> str:
     """Jalankan ProjectDiscovery Nuclei secara terkurasi & ringan pada target publik. Profile: 'quick', 'api', atau 'cve'."""
+    denied = _enforce_tool("run_nuclei_scan")
+    if denied:
+        return denied
     return compress_tool_output(
         await run_nuclei_scan_async(target_url, profile=profile),
         max_chars=5000,
@@ -577,6 +633,9 @@ async def run_nuclei_scan(target_url: str, profile: str = "quick") -> str:
 @database_sandbox_mcp.tool()
 async def validate_sql_schema(sql_text: str) -> str:
     """Validasi skema DDL / SQL milik pengguna secara aman tanpa menyentuh database produksi."""
+    denied = _enforce_tool("validate_sql_schema")
+    if denied:
+        return denied
     return compress_tool_output(validate_ddl_proposal(sql_text), max_chars=4000)
 
 

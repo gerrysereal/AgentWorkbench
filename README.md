@@ -233,6 +233,15 @@ Lakukan authenticated security audit pada https://<DOMAIN_TARGET>/ dengan fokus:
 
 ## Riwayat Pengembangan (Changelog)
 
+### v2.12 — Agent Runtime Evolution
+
+- **Execution lifecycle**: tabel `agent_runs` mencatat state `planned → executing → completed/failed/cancelled` beserta rencana langkah; `run_id` tersimpan di audit log dan dikembalikan di respons/SSE.
+- **Persistent memory**: endpoint `/v1/memory` (GET/POST/DELETE, tenant-scoped) menyimpan catatan lintas sesi; blok `<memory>` otomatis disuntikkan ke konteks run.
+- **Planner & task decomposition**: `_plan_task` (LLM JSON → fallback heuristik) memecah tugas multi-langkah; dibatasi `MAX_PLAN_STEPS`.
+- **Bounded multi-agent execution**: worker per langkah secara berurutan dengan recovery (retry 1x pada error upstream) dan self-check kualitas output.
+- **Tool permission enforcement**: matriks tool per role di `mcp_servers/tool_permissions.py`; gateway meneruskan `X-Role`, mcp-hub menolak tool yang tidak diizinkan role.
+- **Evaluation & recovery**: `assess_output_quality` (quality gate 0-100) memicu perbaikan jawaban bermasalah; status `recovered` dicatat.
+
 ### v2.11 — Token Optimization
 
 - **Intelligent Model Router**: pemilihan tier model (`offensive`/`code`/`worker`/`fast`) berbasis domain, mode, dan sinyal kompleksitas tugas (panjang teks, konteks, marker kode, kata kunci keamanan); keputusan routing tersedia di respons/SSE.
