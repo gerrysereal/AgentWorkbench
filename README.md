@@ -1,27 +1,29 @@
-# agent-platform
+# agent-platform (Agent Workbench)
 
-Platform orkestrasi AI multi-domain untuk rekayasa perangkat lunak, DevSecOps, dan audit keamanan aplikasi web terautentikasi (*Authorized Web QA Security Auditing*). Dirancang dengan arsitektur isolasi kredensial *zero-leak*, eksekusi tool berbasis Model Context Protocol (MCP), serta aturan kalibrasi pelaporan berbasis bukti aktual.
+Platform orkestrasi AI multi-domain untuk rekayasa perangkat lunak, DevSecOps, dan audit keamanan aplikasi web terautentikasi (*Authorized Web QA Security Auditing*). Dirancang dengan arsitektur isolasi kredensial *zero-leak*, eksekusi tool berbasis Model Context Protocol (MCP), **multi-provider LLM routing** dengan *fallback* otomatis, serta aturan kalibrasi pelaporan berbasis bukti aktual.
 
 ---
 
 ## Arsitektur Sistem
 
-Platform terdiri dari tiga komponen utama yang diorkestrasi melalui Docker Compose:
+Lima layanan diorkestrasi melalui Docker Compose:
 
 ```text
 +-----------------------------------------------------------------------------+
 | Web UI (React + TypeScript + Vite + Tailwind CSS)                           |
-| - Domain Workspace  : Auto, Code Engineering, DevSecOps                     |
+| - Domain Workspace  : Auto, Code, Database, Infra, DevSecOps, Office        |
 | - Execution Mode    : auto, fast, deep, offensive                           |
 | - + Auth Guard      : 3-Column Login Exchange & Header/Cookie Vault         |
 +--------------------------------------+--------------------------------------+
-                                       | HTTP / SSE (/v1/chat, /v1/chat/stream)
+                                       | HTTP / SSE (/v1/agent/run, /v1/agent/stream)
                                        v
 +-----------------------------------------------------------------------------+
 | agent-gateway (FastAPI / Python 3.12)                                       |
+| - Multi-Provider LLM Registry & FallbackModel (OpenAI & Anthropic API)      |
 | - Multi-Domain Prompt Router & Offensive QA Calibration Guardrails          |
 | - Ephemeral Auth Metadata Injector (<ephemeral_auth> tanpa rahasia mentah)  |
 | - Post-Turn Automatic Credential Revocation                                 |
+| - Office RAG (vector store via pgvector)                                    |
 +--------------------------------------+--------------------------------------+
                                        | Internal MCP + Bearer Auth Token
                                        v
@@ -35,73 +37,131 @@ Platform terdiri dari tiga komponen utama yang diorkestrasi melalui Docker Compo
 | - db_policy.py    : SQL DDL Policy & Safety Validator                       |
 | - FastEmbed       : Local ONNX Semantic Tool Router (volume cache persisten)|
 +-----------------------------------------------------------------------------+
-Fitur Utama
-1. Multi-Domain & Execution Modes
-Domain Workspace: Pemisahan konteks operasional untuk Auto, Code Engineering, dan DevSecOps.
+| postgres (pgvector) | redis (rate-limit & cache) | docker-socket-proxy      |
++-----------------------------------------------------------------------------+
+```
 
-Mode Non-Offensive (auto, fast, deep): Inspeksi kode, pembuatan patch hemat token, validasi DDL database, audit repositori GitHub, dan pemeriksaan target web tunggal.
+## Fitur Utama
 
-Mode Offensive QA (offensive): Rangkaian audit keamanan web menyeluruh (full-chain) untuk target QA berwenang yang mencakup pemetaan permukaan serang, inspeksi bundle JavaScript, AuthZ differential (terautentikasi vs anonim), pengujian CORS/header/refleksi, dan pemindaian Nuclei terarah.
+### 1. Multi-Domain & Execution Modes
 
-2. Ephemeral Auth Guard (Zero-Leak Credential Vault)
-Isolasi Kredensial Penuh: Password, cookie sesi, dan token Bearer disimpan sementara di memori mcp-hub dan tidak pernah diteruskan ke konteks LLM, riwayat percakapan, atau teks laporan. Model hanya menerima handle referensi sementara (auth_ref), origin yang dikunci (allowed_origin), dan ringkasan metadata audit cookie.
+- **Domain Workspace**: pemisahan konteks operasional untuk Auto, Code Engineering, Database, Infra/DevOps, DevSecOps, dan Office (RAG).
+- **Mode Non-Offensive** (`auto`, `fast`, `deep`): inspeksi kode, pembuatan patch hemat token, validasi DDL database, audit repositori GitHub, dan pemeriksaan target web tunggal.
+- **Mode Offensive QA** (`offensive`): rangkaian audit keamanan web menyeluruh (*full-chain*) untuk target QA berwenang — mencakup pemetaan permukaan serang, inspeksi bundle JavaScript, AuthZ differential (terautentikasi vs anonim), pengujian CORS/header/refleksi, dan pemindaian Nuclei terarah.
 
-Login Exchange 3 Kolom: Pertukaran kredensial langsung ke endpoint login target melalui /internal/ephemeral-login dengan pilihan identifier (email atau username) dan password. Mendukung penangkapan cookie (Set-Cookie) maupun token JSON (access_token, accessToken, token, jwt, id_token).
+### 2. Ephemeral Auth Guard (Zero-Leak Credential Vault)
 
-Header / Cookie Vault: Mendukung target dengan alur SSO, OAuth, MFA, atau Captcha melalui injeksi manual header Cookie atau Authorization.
+- **Isolasi Kredensial Penuh**: password, cookie sesi, dan token Bearer disimpan sementara di memori `mcp-hub` dan tidak pernah diteruskan ke konteks LLM, riwayat percakapan, atau teks laporan. Model hanya menerima *handle* referensi sementara (`auth_ref`), origin yang dikunci (`allowed_origin`), dan ringkasan metadata audit cookie.
+- **Login Exchange 3 Kolom**: pertukaran kredensial langsung ke endpoint login target melalui `/internal/ephemeral-login` dengan pilihan identifier (email atau username) dan password. Mendukung penangkapan cookie (`Set-Cookie`) maupun token JSON (`access_token`, `accessToken`, `token`, `jwt`, `id_token`).
+- **Header / Cookie Vault**: untuk target dengan alur SSO, OAuth, MFA, atau Captcha melalui injeksi manual header `Cookie` atau `Authorization`.
+- **Proteksi Anti-SSRF & Auto-Revoke**: memblokir alamat loopback (`localhost`, `127.0.0.0/8`), domain internal (`.local`, `.internal`), dan jaringan privat (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Seluruh *handle* kredensial dicabut otomatis segera setelah satu siklus audit selesai atau saat TTL berakhir.
+### 3. Audit Siklus Hidup & Flag Set-Cookie
 
-Proteksi Anti-SSRF & Auto-Revoke: Memblokir alamat loopback (localhost, 127.0.0.0/8), domain internal (.local, .internal), dan jaringan privat (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16). Seluruh handle kredensial dicabut otomatis segera setelah satu siklus audit selesai atau saat TTL berakhir.
+- Mengevaluasi header `Set-Cookie` langsung dari respons POST login tanpa membocorkan nilai cookie ke model.
+- Membedakan cookie aktif (`action=SET`) dengan cookie yang dihapus server (`action=CLEARED` via nilai kosong, `Max-Age<=0`, atau `Expires` 1970).
+- Memeriksa keberadaan flag keamanan (`HttpOnly`, `Secure`, `SameSite`) beserta atribut `Path`, `Domain`, `Max-Age`, dan `Expires`.
 
-3. Audit Siklus Hidup & Flag Set-Cookie
-Mengevaluasi header Set-Cookie langsung dari respons POST login tanpa membocorkan nilai cookie ke model.
+### 4. Guardrail Non-Destruktif & Kalibrasi Laporan
 
-Membedakan cookie aktif (action=SET) dengan cookie yang dihapus server (action=CLEARED via nilai kosong, Max-Age<=0, atau Expires 1970).
+- **Safe Method Lock**: `probe_web_endpoint` membatasi metode HTTP pada `GET`, `HEAD`, dan `OPTIONS` untuk mencegah mutasi data produksi/staging secara tidak sengaja.
+- **Anti-Severity Inflation**: endpoint mutasi (`POST`, `PUT`, `DELETE`) yang hanya merespons `405 Method Not Allowed` saat diuji GET dipisahkan ke bagian *Coverage Gap / Perlu Uji Manual* dan dilarang dinaikkan menjadi temuan terverifikasi CRITICAL/HIGH/MEDIUM.
+- **Anti-Spekulasi**: klaim framework atau runtime backend dilarang tanpa header atau fingerprint eksplisit.
+- **Skenario Manual Bersih**: rekomendasi uji manual lanjutan (`curl`) menggunakan variabel lingkungan lokal operator tanpa mencantumkan *handle* `cred_*` yang sudah kedaluwarsa.
 
-Memeriksa keberadaan flag keamanan (HttpOnly, Secure, SameSite) beserta atribut Path, Domain, Max-Age, dan Expires.
+### 5. Multi-Provider LLM Routing & Fallback
 
-4. Guardrail Non-Destruktif & Kalibrasi Laporan
-Safe Method Lock: probe_web_endpoint membatasi metode HTTP pada GET, HEAD, dan OPTIONS untuk mencegah mutasi data produksi/staging secara tidak sengaja.
+- **Multi-provider, multi-key**: setiap provider (kompatibel OpenAI dan kompatibel Anthropic) memiliki `base_url` + `api_key` sendiri. Chain bisa mencampur provider dalam satu `FallbackModel`; bila model pertama gagal, otomatis dicoba yang berikutnya.
+- **Diagnostics yang bisa ditindaklanjuti**: kegagalan tidak lagi dibungkus sebagai `All models from FallbackModel failed (3 sub-exceptions)`. Setiap sub-error dirangkum dengan HTTP status, nama model, dan hint penyebab (401/402/404/429/5xx/timeout/kuota habis).
+- **Placeholder detection**: API key kosong/`dummy`/`CHANGE_ME` ditolak di awal dengan pesan jelas, bukan menghabiskan kuota fallback untuk request yang pasti gagal.
 
-Anti-Severity Inflation: Endpoint mutasi (POST, PUT, DELETE) yang hanya merespons 405 Method Not Allowed saat diuji GET dipisahkan ke bagian Coverage Gap / Perlu Uji Manual dan dilarang dinaikkan menjadi temuan terverifikasi CRITICAL, HIGH, atau MEDIUM.
+## Struktur Direktori
 
-Anti-Spekulasi: Klaim framework atau runtime backend dilarang tanpa header atau fingerprint eksplisit.
-
-Skenario Manual Bersih: Rekomendasi uji manual lanjutan (curl) menggunakan variabel lingkungan lokal operator tanpa mencantumkan handle cred_* yang sudah kedaluwarsa.
-
-Struktur Direktori
-
+```text
 agent-platform/
-├── docker-compose.yml          # Orkestrasi agent-gateway, mcp-hub, dan volume fastembed_cache
-├── .env.example                # Template konfigurasi environment
-├── README.md                   # Dokumentasi platform dan changelog
+├── docker-compose.yml            # Orkestrasi gateway, mcp-hub, postgres, redis, docker-proxy
+├── .env.example                  # Template konfigurasi environment
+├── README.md                     # Dokumentasi platform dan changelog
 ├── gateway/
 │   ├── Dockerfile
 │   ├── requirements.txt
-│   └── main.py                 # FastAPI gateway, SSE stream, prompt router, aturan kalibrasi
+│   ├── main.py                   # FastAPI gateway, SSE stream, prompt router, kalibrasi
+│   ├── llm_providers.py          # Multi-provider registry, FallbackModel, error diagnostics
+│   ├── check_llm.py              # Smoke test provider & chain (python check_llm.py [--dry])
+│   ├── office_rag.py             # RAG router (upload, chunk, embed, retrieve via pgvector)
+│   ├── rbac.py                   # RBAC policies, domain & mode enforcement
+│   └── tenants.py                # Multi-tenant auth, API keys, budget & rate-limit
 ├── mcp_servers/
 │   ├── Dockerfile
 │   ├── requirements.txt
-│   ├── server.py               # FastMCP server & internal vault endpoints
-│   ├── auth_vault.py           # Ephemeral vault, Login Exchange, Set-Cookie lifecycle auditor
-│   ├── web_scanner.py          # Web target auditor, AuthZ differential probe, Nuclei wrapper
-│   ├── devsecops.py            # Full repo audit, Gitleaks, Trivy, SAST patterns
-│   └── db_policy.py            # Validasi kebijakan SQL DDL
+│   ├── server.py                 # FastMCP server & internal vault endpoints
+│   ├── auth_vault.py             # Ephemeral vault, Login Exchange, Set-Cookie auditor
+│   ├── web_scanner.py            # Web target auditor, AuthZ differential, Nuclei wrapper
+│   ├── devsecops.py              # Full repo audit, Gitleaks, Trivy, SAST patterns
+│   └── db_policy.py              # Validasi kebijakan SQL DDL
 └── web/
     ├── package.json
     ├── tsconfig.json
     ├── vite.config.ts
     └── src/
-        └── App.tsx             # Antarmuka SPA React + TypeScript + Tailwind CSS
+        ├── App.tsx              # Antarmuka SPA React + TypeScript + Tailwind CSS
+        ├── api.ts               # Klien fetch/SSE ke gateway
+        ├── types.ts
+        └── components/          # Sidebar, InspectorPanel, MarkdownView, LoginGate
+```
+## Konfigurasi Environment (.env)
 
-Konfigurasi Environment (.env)Siapkan file .env pada root direktori sebelum menjalankan container:VariabelWajibDeskripsiLLM_API_KEYYaAPI key untuk provider model LLMLLM_BASE_URLYaBase URL endpoint kompatibel OpenAIMCP_AUTH_TOKENYaToken rahasia komunikasi internal agent-gateway ke mcp-hubDATABASE_URLOpsionalKoneksi PostgreSQL untuk penyimpanan sesi/metadataDATABASE_RO_URLOpsionalKoneksi read-only untuk inspeksi skema database
+Siapkan file `.env` pada root direktori sebelum menjalankan container (lihat `.env.example`).
 
-Instalasi & Menjalankan Layanan
-Prasyarat
-Docker dan Docker Compose v2
+| Variabel | Wajib | Deskripsi |
+| --- | --- | --- |
+| `LLM_API_KEY` | Ya\* | API key provider default (endpoint kompatibel OpenAI `/v1/chat/completions`) |
+| `LLM_BASE_URL` | Ya\* | Base URL endpoint kompatibel OpenAI |
+| `ANTHROPIC_API_KEY` | Tidak | API key provider Anthropic-compatible (native `/v1/messages`) |
+| `ANTHROPIC_BASE_URL` | Tidak | Base URL provider Anthropic-compatible |
+| `LLM_PROVIDERS` | Tidak | JSON array provider tambahan (multi-key, satu key per provider) |
+| `MCP_AUTH_TOKEN` | Ya | Token rahasia komunikasi internal agent-gateway ke mcp-hub |
+| `GATEWAY_API_KEY` | Ya | API key admin untuk akses SPA/Workbench |
+| `DATABASE_URL` | Opsional | Koneksi PostgreSQL untuk penyimpanan sesi/metadata |
+| `DATABASE_RO_URL` | Opsional | Koneksi read-only untuk inspeksi skema database |
+| `ROUTER_MODELS` / `WORKER_MODELS` / `FAST_MODELS` / `CODE_MODELS` / `OFFENSIVE_MODELS` | Opsional | Chain model per peran; mendukung prefix provider |
 
-Node.js 22+ (untuk build SPA secara lokal; dapat digantikan container node:22-alpine)
+\* Minimal satu provider harus terkonfigurasi. Jika `LLM_API_KEY` kosong, gateway tetap berjalan tetapi setiap request dibalas pesan diagnostik yang jelas (bukan error 500 generik).
 
-Build dan Start
+### Multi-provider & multi-key
+
+Setiap entri chain dapat menunjuk provider tertentu dengan format `<provider>:<model>`. Nama provider yang dikenali: `default` (dari `LLM_BASE_URL`), `anthropic` (dari `ANTHROPIC_BASE_URL`), dan nama apa pun yang dideklarasikan di `LLM_PROVIDERS`.
+
+```dotenv
+LLM_BASE_URL=https://buatsimpel.id/v1
+LLM_API_KEY=sk-...
+
+LLM_PROVIDERS=[{"name":"openrouter","kind":"openai","base_url":"https://openrouter.ai/api/v1","api_key":"sk-or-..."},
+               {"name":"bedrock","kind":"anthropic","base_url":"https://api.bedrock.com.de","api_key":"sk-ant-..."}]
+
+# Chain bisa mencampur provider; bila model pertama gagal, otomatis fallback ke berikutnya
+ROUTER_MODELS=default:deepseek-v4-flash,openrouter:meta-llama/llama-3-70b
+WORKER_MODELS=default:deepseek-v4-pro,bedrock:claude-sonnet-4-5
+```
+
+Verifikasi konfigurasi provider dan chain tanpa membuka Workbench:
+
+```bash
+docker exec agent-gateway python check_llm.py --dry   # hanya cek konfigurasi (tanpa request)
+docker exec agent-gateway python check_llm.py         # kirim 1 request per chain
+```
+
+Status provider juga tersedia di `GET /health` pada field `providers` (`api_key` selalu dimask, mis. `sk-q...8d01`).
+
+## Instalasi & Menjalankan Layanan
+
+### Prasyarat
+
+- Docker dan Docker Compose v2
+- Node.js 22+ (untuk build SPA secara lokal; dapat digantikan container `node:22-alpine`)
+
+### Build dan Start
+
+```bash
 # 1. Build frontend SPA
 cd web
 npm install
@@ -113,80 +173,103 @@ docker compose up -d --build
 
 # 3. Verifikasi status layanan
 docker compose ps
+```
 
-akses http://localhost:8000
+Akses `http://localhost:8000` lalu login dengan `GATEWAY_API_KEY`.
 
-Daftar Endpoint & MCP Tools
-Internal Vault Endpoints (mcp-hub)
-POST /internal/ephemeral-auth — Menyimpan header Cookie atau Authorization terikat origin ke vault sementara.
+> Setelah mengubah `.env`, **wajib recreate** gateway agar env baru dimuat:
+> `docker compose up -d --force-recreate agent-gateway`
 
-POST /internal/ephemeral-login — Menjalankan pertukaran login ke target, mengaudit header Set-Cookie, dan mengembalikan auth_ref + cookie_audit.
+## Daftar Endpoint & MCP Tools
 
-DELETE /internal/ephemeral-auth/{auth_ref} — Mencabut handle kredensial sebelum TTL berakhir.
+### Endpoint Publik (agent-gateway)
 
-MCP Tools
-audit_web_target — Analisis menyeluruh target web: TLS, CSP, security headers, sensitive paths, inspeksi chunk JS, dan cookie.
+| Metode | Path | Deskripsi |
+| --- | --- | --- |
+| `GET` | `/health` | Status gateway, daftar provider LLM, dan chain model |
+| `POST` | `/v1/agent/run` | Eksekusi non-streaming (mengembalikan JSON lengkap) |
+| `POST` | `/v1/agent/stream` | Eksekusi streaming via Server-Sent Events |
+| `GET` | `/v1/sessions` | Daftar sesi milik user |
+| `GET` | `/v1/sessions/{id}/messages` | Riwayat pesan sesi |
+| `DELETE` | `/v1/sessions/{id}` | Hapus sesi |
+| `GET` | `/v1/me` | Profil & budget user saat ini |
+| `GET` | `/v1/admin/stats` | Statistik audit per domain (admin) |
+| `GET` / `POST` | `/v1/admin/users` | Manajemen user & API key (admin) |
+| `GET` / `POST` / `DELETE` | `/v1/knowledge/documents` | Manajemen dokumen Office RAG |
 
-probe_web_endpoint — Uji aktif non-destruktif (methods, cors, reflection, headers, authz differential Auth vs Anon).
+### Internal Vault Endpoints (mcp-hub)
 
-run_nuclei_scan — Pemindaian template Nuclei terarah berdasarkan profil target (api, quick, dll.).
+- `POST /internal/ephemeral-auth` — menyimpan header `Cookie`/`Authorization` terikat origin ke vault sementara.
+- `POST /internal/ephemeral-login` — menjalankan pertukaran login ke target, mengaudit header `Set-Cookie`, dan mengembalikan `auth_ref` + `cookie_audit`.
+- `DELETE /internal/ephemeral-auth/{auth_ref}` — mencabut *handle* kredensial sebelum TTL berakhir.
+- `POST /internal/embed` — embedding teks via FastEmbed (untuk RAG & tool routing).
 
-audit_github_repo / run_full_audit — Pemindaian rahasia (Gitleaks), kerentanan dependensi (Trivy), dan pola SAST.
+### MCP Tools
 
-validate_ddl_proposal — Validasi keamanan dan kepatuhan skema DDL SQL.
+- `audit_github_repo` / `list_repo_files` / `search_repo_code` / `read_repo_file` — audit rahasia (Gitleaks), dependensi (Trivy), pola SAST, dan eksplorasi repo publik.
+- `audit_web_target` — analisis menyeluruh target web: TLS, CSP, security headers, sensitive paths, inspeksi chunk JS, dan cookie.
+- `probe_web_endpoint` — uji aktif non-destruktif (`methods`, `cors`, `reflection`, `headers`, `authz` differential Auth vs Anon).
+- `run_nuclei_scan` — pemindaian template Nuclei terarah berdasarkan profil target (`quick`, `api`, `cve`).
+- `validate_sql_schema` — validasi keamanan dan kepatuhan skema DDL SQL.
 
-Panduan Operasional: Audit Keamanan Terautentikasi
-Buka http://localhost:8000, buat sesi baru, pilih domain DevSecOps, dan atur mode eksekusi ke offensive.
+## Panduan Operasional: Audit Keamanan Terautentikasi
 
-Buka panel + Auth Guard:
+1. Buka `http://localhost:8000`, buat sesi baru, pilih domain **DevSecOps**, dan atur mode eksekusi ke **offensive**.
+2. Buka panel **+ Auth Guard**:
+   - **Tab Login Exchange**: masukkan URL endpoint login target (mis. `https://target-qa.example/api/auth/login`), pilih jenis identifier (email atau username), masukkan kredensial akun uji QA, lalu simpan hingga status berubah **Auth Guard: ON**.
+   - **Tab Header / Cookie**: gunakan apabila target memakai SSO, OAuth, atau memerlukan injeksi cookie/Bearer manual.
+3. Kirim prompt audit yang mencakup ruang lingkup evaluasi:
 
-Tab Login Exchange: Masukkan URL endpoint login target (contoh: https://target-qa.example/api/auth/login), pilih jenis identifier (email atau username), masukkan kredensial akun uji QA, lalu simpan hingga status berubah menjadi Auth Guard: ON.
-
-Tab Header / Cookie: Gunakan tab ini apabila target menggunakan SSO, OAuth, atau memerlukan injeksi cookie/Bearer manual.
-
-Kirim prompt audit yang mencakup ruang lingkup evaluasi:
-
-Plaintext
+```text
 Lakukan authenticated security audit pada https://<DOMAIN_TARGET>/ dengan fokus:
 1. Evaluasi flag keamanan cookie sesi dari metadata login_set_cookie_audit pada blok ephemeral_auth.
 2. Uji AuthZ differential (Auth vs Anon) pada endpoint identitas (mis. /api/auth/me).
 3. Uji IDOR/BOLA read-only (GET) dengan membandingkan resource milik akun uji terhadap ID akun lain.
-4. Masukkan endpoint mutasi (POST/PUT/DELETE) yang hanya merespons 405 ke bagian Coverage Gap, jangan dinaikkan menjadi temuan terverifikasi.
-Tindak lanjuti daftar Coverage Gap (endpoint mutasi seperti POST, PUT, DELETE, rate limiting, dan session revocation) menggunakan pengujian manual terisolasi di luar guard read-only.
+4. Masukkan endpoint mutasi (POST/PUT/DELETE) yang hanya merespons 405 ke bagian Coverage Gap,
+   jangan dinaikkan menjadi temuan terverifikasi.
+```
 
-Riwayat Pengembangan (Changelog)
-v2.8 — Login Exchange, Cookie Lifecycle Audit & Calibration Hardening
-Menambahkan endpoint internal /internal/ephemeral-login dan form Login Exchange 3 kolom (URL Login, pemilih email/username, Password) di Web UI.
+4. Tindak lanjuti daftar *Coverage Gap* (endpoint mutasi, rate limiting, session revocation) menggunakan pengujian manual terisolasi di luar guard read-only.
 
-Mengimplementasikan _audit_login_set_cookies di mcp_servers/auth_vault.py untuk mengaudit flag HttpOnly, Secure, SameSite, atribut Path/Domain/Max-Age/Expires, serta membedakan aksi action=SET vs action=CLEARED (Max-Age=0 / nilai kosong).
+## Riwayat Pengembangan (Changelog)
 
-Meneruskan metadata login_set_cookie_audit ke jalur non-streaming maupun streaming (/v1/chat/stream) di gateway/main.py.
+### v2.9 — Multi-Provider LLM Routing & Diagnostics
 
-Memperketat aturan kalibrasi pada OFFENSIVE_MODE_ADDENDUM untuk mencegah inflasi severity pada endpoint 405, menghapus tebakan stack backend tanpa bukti, dan melarang kemunculan handle cred_* pada skenario curl.
+- Membangun `gateway/llm_providers.py`: registry multi-provider/multi-key untuk endpoint kompatibel OpenAI maupun Anthropic-native, dengan deteksi placeholder API key dan `_UnavailableModel` yang gagal cepat dengan pesan jelas.
+- Menambahkan `gateway/check_llm.py`: smoke test provider & chain (`--dry` untuk cek konfigurasi tanpa request jaringan).
+- Mengganti pesan error generik `All models from FallbackModel failed (3 sub-exceptions)` menjadi ringkasan per-model dengan HTTP status, nama model, dan hint penyebab (401/402/404/429/5xx/timeout/kuota habis); endpoint `run` membalas 502 dan `stream` mengirim `event: error` yang bisa ditindaklanjuti.
+- `model_used` kini melaporkan model yang benar-benar menjawab (bukan model pertama di chain); `reasoning_effort` hanya dikirim ke provider yang kompatibel OpenAI.
+- `/health` menampilkan status provider (key dimask); log ringkasan provider saat startup; HTTP client ditutup saat shutdown.
+- Menambahkan extra `anthropic` pada `pydantic-ai-slim`, meneruskan `LLM_PROVIDERS` di `docker-compose.yml`, dan mendokumentasikan multi-provider di `.env.example`/README.
+- Memperbaiki bug sintaks JSX di `web/src/App.tsx` (`? null ) : (` → `? null : (`) yang membuat `npm run build` gagal; blok error diberi `whitespace-pre-line`.
 
-Menambahkan volume persisten fastembed_cache di docker-compose.yml untuk mempercepat startup mcp-hub.
+### v2.8 — Login Exchange, Cookie Lifecycle Audit & Calibration Hardening
 
-Membersihkan tampilan empty-state Web UI di seluruh domain (Auto, Code Engineering, DevSecOps).
+- Menambahkan endpoint internal `/internal/ephemeral-login` dan form Login Exchange 3 kolom di Web UI.
+- Mengimplementasikan `_audit_login_set_cookies` di `mcp_servers/auth_vault.py` untuk mengaudit flag cookie dan membedakan aksi `SET` vs `CLEARED`.
+- Meneruskan metadata `login_set_cookie_audit` ke jalur non-streaming maupun streaming di `gateway/main.py`.
+- Memperketat aturan kalibrasi pada `OFFENSIVE_MODE_ADDENDUM` untuk mencegah inflasi severity pada endpoint 405.
 
-v2.7 — Ephemeral Auth Guard & Zero-Leak Vault
-Membangun mcp_servers/auth_vault.py dengan penyimpanan kredensial sementara berbasis TTL (auth_ref), penguncian origin (allowed_origin), proteksi anti-SSRF, dan pencabutan otomatis pasca-eksekusi.
+### v2.7 — Ephemeral Auth Guard & Zero-Leak Vault
 
-Menambahkan drawer + Auth Guard di Web UI untuk injeksi Header / Cookie terisolasi.
+- Membangun `mcp_servers/auth_vault.py` dengan kredensial sementara berbasis TTL, penguncian origin, anti-SSRF, dan pencabutan otomatis pasca-eksekusi.
+- Menambahkan drawer **+ Auth Guard** di Web UI.
 
-v2.5 — Active Web QA & Offensive Mode
-Menambahkan modul mcp_servers/web_scanner.py (audit_web_target, probe_web_endpoint, run_nuclei_scan).
+### v2.5 — Active Web QA & Offensive Mode
 
-Mengimplementasikan pengujian AuthZ differential (Auth vs Anon), analisis CSP/CORS/security headers, inspeksi chunk JS, serta kunci metode non-destruktif (GET, HEAD, OPTIONS).
+- Menambahkan `mcp_servers/web_scanner.py` (`audit_web_target`, `probe_web_endpoint`, `run_nuclei_scan`).
+- Mengimplementasikan AuthZ differential, analisis CSP/CORS/header, inspeksi chunk JS, dan kunci metode non-destruktif.
 
-v2.0 — MCP Hub & Local Semantic Tooling
-Memisahkan eksekusi tool ke container agent-mcp-hub berbasis FastMCP dengan autentikasi token bearer internal.
+### v2.0 — MCP Hub & Local Semantic Tooling
 
-Menambahkan pemindai DevSecOps (Gitleaks, Trivy, SAST), validator DDL database (db_policy.py), dan routing tool lokal berbasis FastEmbed.
+- Memisahkan eksekusi tool ke container `agent-mcp-hub` berbasis FastMCP dengan autentikasi token bearer internal.
+- Menambahkan pemindai DevSecOps, validator DDL database (`db_policy.py`), dan routing tool lokal berbasis FastEmbed.
 
-v1.0 — Core Gateway & Multi-Domain Workspace
-Inisialisasi agent-gateway berbasis FastAPI dengan dukungan Server-Sent Events (SSE) streaming.
+### v1.0 — Core Gateway & Multi-Domain Workspace
 
-Membangun antarmuka pengguna gelap berbasis React, TypeScript, dan Tailwind CSS dengan manajemen sesi dan pemilih domain (Auto, Code Engineering, DevSecOps).
+- Inisialisasi `agent-gateway` berbasis FastAPI dengan dukungan Server-Sent Events (SSE) streaming.
+- Membangun antarmuka pengguna berbasis React, TypeScript, dan Tailwind CSS dengan manajemen sesi dan pemilih domain.
 
-Catatan Penggunaan & Kepatuhan
+## Catatan Penggunaan & Kepatuhan
+
 Seluruh fitur Active Web QA dan Offensive Mode pada platform ini ditujukan secara eksklusif untuk pengujian keamanan yang memiliki izin tertulis pada sistem milik sendiri atau lingkungan QA yang berwenang.

@@ -21,14 +21,14 @@ from pydantic_ai import Agent, UsageLimits
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.mcp import MCPServerStreamableHTTP
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
-from pydantic_ai.models.fallback import FallbackModel
-from pydantic_ai.providers.openai import OpenAIProvider
 
-try:
-    from pydantic_ai.models.openai import OpenAIChatModel as OpenAIModel
-except ImportError:
-    from pydantic_ai.models.openai import OpenAIModel
-
+from llm_providers import (
+    GatewayModelError,
+    LLMRegistry,
+    close_http_clients,
+    failure_from,
+    provider_kind_of,
+)
 from office_rag import build_rag_router, prefetch_office_context
 from rbac import AuthenticatedActor, ROLE_POLICIES, enforce_domain_and_mode
 from tenants import TenantManager
@@ -45,8 +45,8 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0").strip()
 SKILLS_DIR = Path(os.getenv("SKILLS_DIR", "/app/skills"))
 STATIC_WEB_DIR = Path(os.getenv("STATIC_WEB_DIR", "/app/web_dist"))
 
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").strip()
-LLM_API_KEY = os.getenv("LLM_API_KEY", "dummy").strip()
+# Provider LLM dibaca oleh llm_providers (LLM_BASE_URL/LLM_API_KEY,
+# ANTHROPIC_BASE_URL/ANTHROPIC_API_KEY, dan LLM_PROVIDERS).
 
 DEFAULT_GENERAL_CHAIN = ["deepseek-v4-pro", "deepseek-v4-flash", "glm-5.3-flash"]
 DEFAULT_FAST_CHAIN = ["deepseek-v4-flash", "glm-5.3-flash", "deepseek-v4-pro"]
@@ -142,69 +142,28 @@ def _load_skills() -> dict[str, dict[str, Any]]:
     return loaded
 
 
-class _ProxySanitizingTransport(httpx.AsyncBaseTransport):
-    """Menormalisasi respons JSON proxy OpenAI-compatible dan menangkap error HTTP 200."""
-
-    def __init__(self) -> None:
-        self._inner = httpx.AsyncHTTPTransport()
-
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        resp = await self._inner.handle_async_request(request)
-        ctype = (resp.headers.get("content-type") or "").lower()
-        if "text/event-stream" in ctype or "application/json" not in ctype:
-            return resp
-
-        raw = await resp.aread()
-        clean_headers = [
-            (k, v)
-            for k, v in resp.headers.raw
-            if k.lower() not in (b"content-encoding", b"transfer-encoding", b"content-length")
-        ]
-
-        try:
-            data = json.loads(raw)
-        except Exception:
-            clean_headers.append((b"content-length", str(len(raw)).encode()))
-            return httpx.Response(status_code=resp.status_code, headers=clean_headers, content=raw, request=request)
-
-        if isinstance(data, dict):
-            # Proxy mengirim error payload dengan status HTTP 200 -> ubah jadi 502 agar FallbackModel bekerja
-            if resp.status_code == 200 and "choices" not in data:
-                logger.warning("Upstream HTTP 200 tanpa choices: %s", raw[:300])
-                clean_headers.append((b"content-length", str(len(raw)).encode()))
-                return httpx.Response(status_code=502, headers=clean_headers, content=raw, request=request)
-
-            # Lengkapi field literal wajib ChatCompletion bila dihilangkan/null oleh proxy
-            if "choices" in data:
-                if data.get("object") != "chat.completion":
-                    data["object"] = "chat.completion"
-                if not data.get("id"):
-                    data["id"] = f"chatcmpl-proxy-{int(time.time())}"
-                if not isinstance(data.get("created"), int):
-                    data["created"] = int(time.time())
-                if not data.get("model"):
-                    data["model"] = "unknown"
-                fixed = json.dumps(data, ensure_ascii=False).encode("utf-8")
-                clean_headers.append((b"content-length", str(len(fixed)).encode()))
-                return httpx.Response(status_code=resp.status_code, headers=clean_headers, content=fixed, request=request)
-
-        clean_headers.append((b"content-length", str(len(raw)).encode()))
-        return httpx.Response(status_code=resp.status_code, headers=clean_headers, content=raw, request=request)
-
-    async def aclose(self) -> None:
-        await self._inner.aclose()
+llm_registry = LLMRegistry.from_env()
 
 
-_llm_http_client = httpx.AsyncClient(
-    transport=_ProxySanitizingTransport(),
-    timeout=httpx.Timeout(120.0, connect=15.0),
-)
+def _log_provider_summary() -> None:
+    info = llm_registry.health()
+    if not info["ready"]:
+        logger.error(
+            "Tidak ada provider LLM dengan API key valid. Isi LLM_API_KEY (atau ANTHROPIC_API_KEY / "
+            "LLM_PROVIDERS) di .env, lalu jalankan `docker compose up -d --force-recreate agent-gateway`."
+        )
+    for p in info["providers"]:
+        logger.info(
+            "Provider '%s' (kind=%s, base_url=%s, key=%s, siap=%s)",
+            p["name"], p["kind"], p["base_url"], p["api_key"], p["key_configured"],
+        )
+
+
+_log_provider_summary()
 
 
 def _build_model_chain(names: list[str]) -> Any:
-    provider = OpenAIProvider(base_url=LLM_BASE_URL, api_key=LLM_API_KEY, http_client=_llm_http_client)
-    models = [OpenAIModel(n, provider=provider) for n in names]
-    return models[0] if len(models) == 1 else FallbackModel(*models)
+    return llm_registry.build_chain(names)
 
 
 router_model = _build_model_chain(ROUTER_CHAIN)
@@ -228,7 +187,7 @@ def _select_worker_model(domain: str, mode: ModeType) -> tuple[Any, str]:
     return worker_model, WORKER_CHAIN[0]
 
 
-def _turn_model_settings(domain: str, mode: ModeType) -> dict[str, Any]:
+def _turn_model_settings(domain: str, mode: ModeType, model: Any = None) -> dict[str, Any]:
     if mode == "fast":
         max_tok = 2048
     elif domain == "office":
@@ -239,7 +198,9 @@ def _turn_model_settings(domain: str, mode: ModeType) -> dict[str, Any]:
         max_tok = 3200
     effort = DEEP_REASONING_EFFORT if mode == "deep" else DEFAULT_REASONING_EFFORT
     settings: dict[str, Any] = {"max_tokens": max_tok}
-    if effort and effort.lower() != "none":
+    # extra_body["reasoning_effort"] hanya dikenal endpoint ChatCompletion
+    # (OpenAI-compatible); endpoint Anthropic akan menolaknya.
+    if effort and effort.lower() != "none" and provider_kind_of(model) != "anthropic":
         settings["extra_body"] = {"reasoning_effort": effort}
     return settings
 
@@ -258,6 +219,26 @@ def _extract_usage(usage_obj: Any) -> tuple[int, int, int, int]:
 def _extract_burned_tokens(exc: Exception) -> int:
     m = re.search(r"total_tokens=(\d+)", str(exc))
     return int(m.group(1)) if m else 0
+
+
+def _resolved_model_name(result: Any, fallback: str) -> str:
+    """Nama model yang benar-benar menjawab (bukan sekadar model pertama di chain)."""
+    candidates: list[Any] = []
+    try:
+        candidates.append(getattr(result, "response", None))
+    except Exception:
+        pass
+    candidates.append(result)
+    for obj in candidates:
+        if obj is None:
+            continue
+        try:
+            name = getattr(obj, "model_name", None)
+        except Exception:
+            continue
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    return fallback
 
 
 def _make_agent(model: Any, prompt: str, mcp_server: Optional[MCPServerStreamableHTTP] = None) -> Agent:
@@ -476,8 +457,8 @@ async def _route_domain(task: str, allowed: frozenset[str]) -> str:
         picked = re.sub(r"[^a-z]", "", str(res.output).lower())
         if picked in allowed:
             return picked
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("Router model gagal, fallback ke domain default: %s", failure_from(e))
     return "code" if "code" in allowed else sorted(allowed)[0]
 
 
@@ -494,6 +475,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await close_http_clients()
         if db_pool:
             await db_pool.close()
         if redis_client:
@@ -619,6 +601,7 @@ async def health():
             "code": CODE_CHAIN,
             "offensive": OFFENSIVE_CHAIN,
         },
+        "providers": llm_registry.health(),
         "audit_db_ready": db_pool is not None,
     }
 
@@ -782,7 +765,7 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
     history = await _load_history(actor.user_id, req.session_id, domain)
     system_prompt, mcp, exec_path, target_hint, limits = _prepare_execution(actor, req, domain, history)
     model, model_name = _select_worker_model(domain, req.mode)
-    settings = _turn_model_settings(domain, req.mode)
+    settings = _turn_model_settings(domain, req.mode, model)
 
     web_target = _extract_web_target_url(req.task, req.context_data, history)
     auth_info = await _mint_ephemeral_auth(actor, req, web_target)
@@ -813,6 +796,7 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
         else:
             result = await agent.run(user_prompt, message_history=history, usage_limits=limits, model_settings=settings)
         output_text = str(result.output)
+        model_name = _resolved_model_name(result, model_name)
         in_tok, out_tok, tot_tok, reasoning_tok = _extract_usage(result.usage())
         latency_ms = int((time.perf_counter() - started) * 1000)
         budget = await tenant_manager.record_token_usage(actor, tot_tok)
@@ -847,6 +831,25 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
             latency_ms=latency_ms, out_tok=burned, total_tok=burned, error_detail=str(e),
         )
         raise HTTPException(status_code=429, detail=f"Batas keamanan token/iterasi tercapai: {e}")
+    except GatewayModelError as e:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        await _log_audit(
+            actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
+            model_used=model_name, task=req.task, status="upstream_error", http_status=502,
+            latency_ms=latency_ms, error_detail=str(e)[:2000],
+        )
+        raise HTTPException(status_code=502, detail=str(e))
+    except Exception as e:
+        # Termasuk FallbackExceptionGroup: ubah jadi pesan yang bisa ditindaklanjuti.
+        friendly = failure_from(e)
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        logger.exception("Agent run error")
+        await _log_audit(
+            actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
+            model_used=model_name, task=req.task, status="error", http_status=502,
+            latency_ms=latency_ms, error_detail=str(friendly)[:2000],
+        )
+        raise HTTPException(status_code=502, detail=str(friendly))
     finally:
         await _revoke_ephemeral_auth(auth_ref)
 
@@ -877,7 +880,7 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
             history = await _load_history(actor.user_id, req.session_id, domain)
             system_prompt, mcp, exec_path, target_hint, limits = _prepare_execution(actor, req, domain, history)
             model, model_name = _select_worker_model(domain, req.mode)
-            settings = _turn_model_settings(domain, req.mode)
+            settings = _turn_model_settings(domain, req.mode, model)
 
             web_target = _extract_web_target_url(req.task, req.context_data, history)
             auth_info = await _mint_ephemeral_auth(actor, req, web_target)
@@ -931,6 +934,7 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
                     in_tok, out_tok, tot_tok, reasoning_tok = _extract_usage(stream_res.usage())
 
             final_text = "".join(full_chunks)
+            model_name = _resolved_model_name(stream_res if not mcp else result, model_name)
             latency_ms = int((time.perf_counter() - started) * 1000)
             budget = await tenant_manager.record_token_usage(actor, tot_tok)
             await _save_turn(actor.user_id, req.session_id, domain, req.task, final_text)
@@ -966,8 +970,17 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
         except HTTPException as e:
             yield _sse("error", {"status": e.status_code, "detail": e.detail})
         except Exception as e:
+            # Termasuk FallbackExceptionGroup dari FallbackModel: tampilkan
+            # ringkasan per-model, bukan "All models ... failed (3 sub-exceptions)".
+            friendly = failure_from(e)
+            latency_ms = int((time.perf_counter() - started) * 1000)
             logger.exception("Stream error")
-            yield _sse("error", {"status": 500, "detail": f"Error internal gateway: {e}"})
+            await _log_audit(
+                actor=actor, session_id=req.session_id, domain=domain, execution_path=exec_path,
+                model_used=model_name, task=req.task, status="upstream_error", http_status=502,
+                latency_ms=latency_ms, error_detail=str(friendly)[:2000],
+            )
+            yield _sse("error", {"status": 502, "detail": str(friendly)})
         finally:
             await _revoke_ephemeral_auth(auth_ref)
 

@@ -66,11 +66,19 @@ services:
     env_file:
       - .env
     environment:
+      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       REDIS_URL: redis://redis:6379/0
       MCP_BASE_URL: http://mcp-hub:8001
       SKILLS_DIR: /app/skills
       STATIC_WEB_DIR: /app/web_dist
+      OFFENSIVE_MODELS: ${OFFENSIVE_MODELS}
+      CODE_MODELS: ${CODE_MODELS}
+      FAST_MODELS: ${FAST_MODELS}
+      WORKER_MODELS: ${WORKER_MODELS}
+      ROUTER_MODELS: ${ROUTER_MODELS}
+      LLM_PROVIDERS: ${LLM_PROVIDERS:-}
     volumes:
       - ./skills:/app/skills:ro
       - ./web/dist:/app/web_dist:ro

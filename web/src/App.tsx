@@ -418,7 +418,7 @@ export default function App() {
         </header>
 
         <div className="flex-1 overflow-y-auto px-6 py-6">
-          {messages.length === 0 ? null ) : (
+          {messages.length === 0 ? null : (
             <div className="mx-auto max-w-3xl space-y-6">
               {messages.map((m) => (
                 <article key={m.id}>
@@ -444,7 +444,7 @@ export default function App() {
                         )}
                       </div>
                       {m.error ? (
-                        <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+                        <div className="whitespace-pre-line rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
                           {m.error}
                         </div>
                       ) : m.content ? (
