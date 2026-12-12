@@ -136,6 +136,9 @@ export async function streamAgentRun(
     task: string;
     session_id: string;
     context_data: string;
+    auth_header?: string;
+    login_url?: string;
+    login_payload?: string;
   },
   callbacks: StreamCallbacks,
   signal?: AbortSignal

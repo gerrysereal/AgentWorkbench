@@ -1,6 +1,5 @@
 import asyncio
 import hashlib
-import ipaddress
 import json
 import os
 import re
@@ -14,8 +13,18 @@ from typing import Optional
 
 import httpx
 
+from auth_vault import (
+    SENSITIVE_HEADER_KEYS,
+    USER_AGENT,
+    extract_origin,
+    is_blocked_auth_path,
+    redact_secrets,
+    resolve_ephemeral_auth,
+    validate_public_url,
+)
+from exec_policy import ExecutionDenied, popen_command
+
 NUCLEI_TEMPLATES_DIR = os.getenv("NUCLEI_TEMPLATES_DIR", "/opt/nuclei-templates")
-USER_AGENT = "EngineeringTeam-QA-Scanner/1.1 (+authorized-security-test)"
 
 SENSITIVE_PATHS = [
     "/.env", "/.git/HEAD", "/.git/config", "/robots.txt", "/sitemap.xml",
@@ -57,60 +66,10 @@ ASSET_JS_RE = re.compile(
 )
 
 
-def _is_ip_public(ip_str: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
-    return not (
-        ip.is_private or ip.is_loopback or ip.is_link_local
-        or ip.is_multicast or ip.is_reserved or ip.is_unspecified
-    )
-
-
-def validate_public_url(raw_url: str) -> tuple[str, str, int]:
-    url = raw_url.strip()
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError("URL harus memakai skema http:// atau https://")
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
-        raise ValueError("Hostname tidak valid.")
-    if host in ("localhost", "ip6-localhost") or host.endswith((".local", ".internal", ".localhost")):
-        raise ValueError("Target lokal/internal diblokir oleh kebijakan anti-SSRF.")
-    if "." not in host and not _is_ip_public(host):
-        raise ValueError("Hostname internal/single-label diblokir oleh kebijakan anti-SSRF.")
-
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except socket.gaierror as e:
-        raise ValueError(f"DNS lookup gagal untuk '{host}': {e}")
-
-    resolved_ips = {info[4][0] for info in infos if info[4]}
-    if not resolved_ips:
-        raise ValueError(f"Tidak ada IP yang ter-resolve untuk '{host}'.")
-    for ip_str in resolved_ips:
-        if not _is_ip_public(ip_str):
-            raise ValueError(f"Target resolve ke alamat non-publik ({ip_str}); diblokir anti-SSRF.")
-    return url, host, port
-
-
-def _parse_auth_header(auth_header: str) -> dict[str, str]:
-    raw = (auth_header or "").strip()
-    if not raw or "\n" in raw or "\r" in raw:
+def _strip_sensitive_headers(hdrs: Optional[dict[str, str]]) -> dict[str, str]:
+    if not hdrs:
         return {}
-    if ":" in raw:
-        k, v = raw.split(":", 1)
-        key = k.strip()
-        val = v.strip()
-        if key.lower() in ("authorization", "cookie", "x-api-key") and val:
-            return {key: val}
-    elif raw.lower().startswith("bearer "):
-        return {"Authorization": raw}
-    return {}
+    return {k: v for k, v in hdrs.items() if k.lower() not in SENSITIVE_HEADER_KEYS}
 
 
 async def _safe_request(
@@ -123,9 +82,14 @@ async def _safe_request(
 ) -> tuple[httpx.Response, list[str]]:
     chain: list[str] = []
     cur_url = url
+    start_origin = extract_origin(url)
+    cur_headers = dict(headers) if headers else {}
+
     for _ in range(max_redirects + 1):
         validate_public_url(cur_url)
-        resp = await client.request(method, cur_url, headers=headers, follow_redirects=False)
+        if extract_origin(cur_url) != start_origin:
+            cur_headers = _strip_sensitive_headers(cur_headers)
+        resp = await client.request(method, cur_url, headers=cur_headers or None, follow_redirects=False)
         chain.append(f"{resp.status_code} {cur_url}")
         if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
             cur_url = urllib.parse.urljoin(cur_url, resp.headers["location"])
@@ -150,7 +114,7 @@ def _inspect_tls_sync(host: str, port: int) -> str:
                     exp_info = f"{dt.strftime('%Y-%m-%d')} ({days} hari lagi)"
                 issuer_parts = dict(x[0] for x in cert.get("issuer", [])) if cert.get("issuer") else {}
                 issuer = issuer_parts.get("organizationName") or issuer_parts.get("commonName") or "unknown"
-                return f"TLS={proto}, Cipher={cipher}, Issuer={issuer}, Expiry={exp_info}"
+                return f"TLS={proto}, Cipher={cipher}, Issuer={issuer}, Checked={datetime.now(timezone.utc).strftime('%Y-%m-%d')}, Expiry={exp_info}"
     except Exception as e:
         return f"TLS check gagal: {e}"
 
@@ -225,20 +189,20 @@ def _extract_forms(html: str) -> list[str]:
     return out
 
 
-async def audit_web_target_async(target_url: str, auth_header: str = "") -> str:
+async def audit_web_target_async(target_url: str, auth_ref: str = "", owner_id: str = "") -> str:
     try:
         clean_url, host, port = validate_public_url(target_url)
+        auth_headers, secret_values = resolve_ephemeral_auth(auth_ref, clean_url, owner_id=owner_id)
     except ValueError as e:
-        return f"Target ditolak: {e}"
+        return f"Target/Auth ditolak: {e}"
 
     timeout = httpx.Timeout(8.0, connect=5.0)
-    base_headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/json,*/*;q=0.8"}
-    extra_auth = _parse_auth_header(auth_header)
-    base_headers.update(extra_auth)
+    anon_headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/json,*/*;q=0.8"}
+    req_headers = {**anon_headers, **auth_headers}
 
-    async with httpx.AsyncClient(timeout=timeout, verify=True, headers=base_headers) as client:
+    async with httpx.AsyncClient(timeout=timeout, verify=True, headers=anon_headers) as client:
         try:
-            resp, chain = await _safe_request(client, "GET", clean_url)
+            resp, chain = await _safe_request(client, "GET", clean_url, headers=req_headers)
         except Exception as e:
             return f"Gagal menghubungi target `{clean_url}`: {e}"
 
@@ -267,7 +231,7 @@ async def audit_web_target_async(target_url: str, auth_header: str = "") -> str:
         cors_findings: list[str] = []
         for test_origin in ("https://evil.example.invalid", "null"):
             try:
-                c_resp = await client.get(final_url, headers={"Origin": test_origin}, follow_redirects=False)
+                c_resp = await client.get(final_url, headers={**req_headers, "Origin": test_origin}, follow_redirects=False)
                 acao = c_resp.headers.get("access-control-allow-origin", "")
                 acac = c_resp.headers.get("access-control-allow-credentials", "")
                 if acao == test_origin or (acao == "*" and acac.lower() == "true"):
@@ -293,7 +257,7 @@ async def audit_web_target_async(target_url: str, auth_header: str = "") -> str:
         async def _probe_path(path: str):
             async with sem:
                 try:
-                    p_resp = await client.get(origin + path, follow_redirects=False)
+                    p_resp = await client.get(origin + path, headers=req_headers, follow_redirects=False)
                     if p_resp.status_code in (404, 410, 400, 502, 503):
                         return
                     body_hash = hashlib.sha256(p_resp.content[:2048]).hexdigest()
@@ -353,33 +317,56 @@ async def audit_web_target_async(target_url: str, auth_header: str = "") -> str:
 
         await asyncio.gather(*[_inspect_js(u) for u in js_candidates])
 
-        # Auto-probe non-destruktif untuk hingga 6 endpoint API hasil temuan JS
+        # Auto-probe non-destruktif (skip path logout/destruktif jika sesi authenticated aktif)
         probed_apis: list[str] = []
         clean_api_candidates = [
             r for r in sorted(api_routes)
-            if "{" not in r and ":" not in r and not r.endswith((".js", ".css", ".png", ".svg"))
-        ][:6]
+            if "{" not in r
+            and ":" not in r
+            and not r.endswith((".js", ".css", ".png", ".svg"))
+            and not (auth_headers and is_blocked_auth_path(r))
+        ][:8]
 
         async def _probe_api_route(route: str):
             async with sem:
-                try:
-                    a_resp = await client.get(origin + route, follow_redirects=False)
-                    ctype = a_resp.headers.get("content-type", "").split(";")[0]
-                    allow = a_resp.headers.get("allow", "")
-                    body_preview = re.sub(r"\s+", " ", a_resp.text[:100]).strip() if "json" in ctype.lower() else ""
-                    extra = f" | preview: `{body_preview}`" if body_preview else ""
-                    if allow:
-                        extra += f" | Allow: `{allow}`"
-                    probed_apis.append(f"`GET {route}` -> HTTP {a_resp.status_code} ({ctype or 'n/a'}, {len(a_resp.content)}B){extra}")
-                except Exception:
-                    return
+                candidates = [route]
+                if not route.startswith("/api/"):
+                    candidates.append("/api" + route)
+                for idx, cand in enumerate(candidates):
+                    try:
+                        a_resp = await client.get(origin + cand, headers=req_headers, follow_redirects=False)
+                        ctype = a_resp.headers.get("content-type", "").split(";")[0]
+                        is_spa_miss = a_resp.status_code == 404 or "html" in ctype.lower()
+                        if idx == 0 and is_spa_miss and len(candidates) > 1:
+                            continue
+                        allow = a_resp.headers.get("allow", "")
+                        body_preview = re.sub(r"\s+", " ", a_resp.text[:140]).strip() if "json" in ctype.lower() else ""
+                        diff_note = ""
+                        if auth_headers:
+                            u_resp = await client.get(origin + cand, headers=anon_headers, follow_redirects=False)
+                            diff_note = f" | Auth={a_resp.status_code} ({len(a_resp.content)}B) vs Anon={u_resp.status_code} ({len(u_resp.content)}B)"
+                        extra = f" | preview: `{body_preview}`" if body_preview else ""
+                        if allow:
+                            extra += f" | Allow: `{allow}`"
+                        probed_apis.append(
+                            f"`GET {cand}` -> HTTP {a_resp.status_code} ({ctype or 'n/a'}, {len(a_resp.content)}B){diff_note}{extra}"
+                        )
+                        break
+                    except Exception:
+                        continue
 
         if clean_api_candidates:
             await asyncio.gather(*[_probe_api_route(r) for r in clean_api_candidates])
 
+    auth_summary = (
+        f"Authenticated via Ephemeral Guard (`{auth_ref}`, origin-pinned, anti-logout aktif)"
+        if auth_headers
+        else "Unauthenticated (publik)"
+    )
+
     lines = [
         f"### Web Security Audit: `{final_url}`",
-        f"- **Auth Context:** {'Authenticated header diberikan' if extra_auth else 'Unauthenticated (publik)'}",
+        f"- **Auth Context:** {auth_summary}",
         f"- **Redirect/Status:** {' -> '.join(chain)}",
         f"- **TLS:** {tls_line}",
         f"- **Fingerprint:** {json.dumps(server_fp) if server_fp else 'minimal'}",
@@ -401,19 +388,21 @@ async def audit_web_target_async(target_url: str, auth_header: str = "") -> str:
         "#### Non-Destructive API Route Probing",
         *(["- " + p for p in probed_apis] if probed_apis else ["- Tidak ada endpoint API statis yang di-probe."]),
     ]
-    return "\n".join(lines)[:6500]
+    return redact_secrets("\n".join(lines)[:6800], secret_values)
 
 
 async def probe_web_endpoint_async(
     target_url: str,
     method: str = "GET",
-    checks: str = "methods,cors,reflection,headers",
-    auth_header: str = "",
+    checks: str = "methods,cors,reflection,headers,authz",
+    auth_ref: str = "",
+    owner_id: str = "",
 ) -> str:
     try:
         clean_url, _, _ = validate_public_url(target_url)
+        auth_headers, secret_values = resolve_ephemeral_auth(auth_ref, clean_url, owner_id=owner_id)
     except ValueError as e:
-        return f"Target ditolak: {e}"
+        return f"Target/Auth ditolak: {e}"
 
     clean_method = method.strip().upper()
     if clean_method not in ("GET", "HEAD", "OPTIONS"):
@@ -421,15 +410,42 @@ async def probe_web_endpoint_async(
     wanted = {c.strip().lower() for c in checks.split(",") if c.strip()}
     results: list[str] = [f"### Active Endpoint Probe: `{clean_url}`"]
 
-    base_headers = {"User-Agent": USER_AGENT}
-    base_headers.update(_parse_auth_header(auth_header))
+    anon_headers = {"User-Agent": USER_AGENT}
+    req_headers = {**anon_headers, **auth_headers}
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=5.0), headers=base_headers) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=5.0), headers=anon_headers) as client:
+        if "authz" in wanted and auth_headers:
+            try:
+                r_auth = await client.request(clean_method, clean_url, headers=req_headers, follow_redirects=False)
+                r_anon = await client.request(clean_method, clean_url, headers=anon_headers, follow_redirects=False)
+                a_prev = re.sub(r"\s+", " ", r_auth.text[:140]).strip()
+                u_prev = re.sub(r"\s+", " ", r_anon.text[:140]).strip()
+                results.append(
+                    f"- **AuthZ Differential Check:** Auth={r_auth.status_code} ({len(r_auth.content)}B) vs "
+                    f"Anon={r_anon.status_code} ({len(r_anon.content)}B) | "
+                    f"Auth preview: `{a_prev}` | Anon preview: `{u_prev}`"
+                )
+                parsed_u = urllib.parse.urlparse(clean_url)
+                a_ctype = r_auth.headers.get("content-type", "").lower()
+                if (r_auth.status_code == 404 or "html" in a_ctype) and parsed_u.path and not parsed_u.path.startswith("/api/"):
+                    api_url = urllib.parse.urlunparse(parsed_u._replace(path="/api" + parsed_u.path))
+                    ra2 = await client.request(clean_method, api_url, headers=req_headers, follow_redirects=False)
+                    ru2 = await client.request(clean_method, api_url, headers=anon_headers, follow_redirects=False)
+                    a2_prev = re.sub(r"\s+", " ", ra2.text[:160]).strip()
+                    u2_prev = re.sub(r"\s+", " ", ru2.text[:160]).strip()
+                    results.append(
+                        f"- **AuthZ Fallback (`{api_url}`):** Auth={ra2.status_code} ({len(ra2.content)}B) vs "
+                        f"Anon={ru2.status_code} ({len(ru2.content)}B) | "
+                        f"Auth preview: `{a2_prev}` | Anon preview: `{u2_prev}`"
+                    )
+            except Exception as e:
+                results.append(f"- **AuthZ Differential Check:** error ({e})")
+
         if "methods" in wanted:
             try:
-                opt = await client.request("OPTIONS", clean_url, follow_redirects=False)
+                opt = await client.request("OPTIONS", clean_url, headers=req_headers, follow_redirects=False)
                 allow = opt.headers.get("allow") or opt.headers.get("access-control-allow-methods") or "n/a"
-                trc = await client.request("TRACE", clean_url, follow_redirects=False)
+                trc = await client.request("TRACE", clean_url, headers=anon_headers, follow_redirects=False)
                 results.append(f"- **HTTP Methods:** OPTIONS={opt.status_code} (Allow: `{allow}`), TRACE={trc.status_code}")
             except Exception as e:
                 results.append(f"- **HTTP Methods:** error ({e})")
@@ -438,7 +454,7 @@ async def probe_web_endpoint_async(
             cors_hits = []
             for org in ("https://evil.example.invalid", "null"):
                 try:
-                    r = await client.request(clean_method, clean_url, headers={"Origin": org}, follow_redirects=False)
+                    r = await client.request(clean_method, clean_url, headers={**req_headers, "Origin": org}, follow_redirects=False)
                     acao = r.headers.get("access-control-allow-origin")
                     acac = r.headers.get("access-control-allow-credentials")
                     if acao:
@@ -449,7 +465,7 @@ async def probe_web_endpoint_async(
 
         if "headers" in wanted:
             try:
-                r = await client.get(clean_url, headers={"X-Forwarded-Host": "evil-host.example.invalid"}, follow_redirects=False)
+                r = await client.get(clean_url, headers={**req_headers, "X-Forwarded-Host": "evil-host.example.invalid"}, follow_redirects=False)
                 reflected_host = "evil-host.example.invalid" in (r.text[:30000] + str(r.headers.get("location", "")))
                 cache_ctrl = r.headers.get("cache-control", "none")
                 vary = r.headers.get("vary", "none")
@@ -471,7 +487,7 @@ async def probe_web_endpoint_async(
                 q["q"] = [probe_val]
             probe_url = urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(q, doseq=True)))
             try:
-                r = await client.get(probe_url, follow_redirects=False)
+                r = await client.get(probe_url, headers=req_headers, follow_redirects=False)
                 body = r.text[:80000]
                 raw_reflected = probe_val in body
                 canary_only = canary in body
@@ -484,7 +500,7 @@ async def probe_web_endpoint_async(
             except Exception as e:
                 results.append(f"- **Input Reflection & Error Probe:** error ({e})")
 
-    return "\n".join(results)[:3200]
+    return redact_secrets("\n".join(results)[:3400], secret_values)
 
 
 def _run_nuclei_sync(target_url: str, profile: str) -> str:
@@ -543,7 +559,7 @@ def _run_nuclei_sync(target_url: str, profile: str) -> str:
     timed_out = False
     raw_out = ""
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = popen_command(cmd)
         try:
             out_bytes, _ = proc.communicate(timeout=45)
             raw_out = (out_bytes or b"").decode("utf-8", errors="ignore")
@@ -553,6 +569,8 @@ def _run_nuclei_sync(target_url: str, profile: str) -> str:
             rem_out, _ = proc.communicate()
             partial = (exc.output or b"") + (rem_out or b"")
             raw_out = partial.decode("utf-8", errors="ignore")
+    except ExecutionDenied as e:
+        return f"Eksekusi Nuclei ditolak (exec-policy): {e}"
     except FileNotFoundError:
         return "Binary `nuclei` tidak terpasang."
     except Exception as e:
@@ -586,6 +604,7 @@ def _run_nuclei_sync(target_url: str, profile: str) -> str:
     if not findings:
         return f"### Nuclei Scan (`{prof}`{note}): `{target_url}`\nTidak ada temuan pada `{cfg['severity']}`."
     return f"### Nuclei Scan (`{prof}`{note}): `{target_url}` ({len(findings)} temuan)\n" + "\n".join(row for _, row in findings[:30])
+
 
 async def run_nuclei_scan_async(target_url: str, profile: str = "quick") -> str:
     try:

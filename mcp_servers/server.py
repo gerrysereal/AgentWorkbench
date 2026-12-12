@@ -3,12 +3,14 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tarfile
 import time
 import urllib.parse
 from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Optional
 
@@ -47,6 +49,10 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DATABASE_RO_URL = os.getenv("DATABASE_RO_URL", "").strip()
 WORKSPACE_ROOT = Path(os.getenv("WORKSPACE_ROOT", "/workspace"))
 EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL", "intfloat/multilingual-e5-small")
+
+# Identitas pengguna (actor) yang melakukan permintaan MCP; diisi oleh middleware
+# dari header X-Actor-Id yang dikirim agent-gateway untuk binding kepemilikan.
+_ACTOR_CTX: ContextVar[str] = ContextVar("mcp_actor", default="")
 
 rag_pool: Optional[asyncpg.Pool] = None
 ro_pool: Optional[asyncpg.Pool] = None
@@ -139,11 +145,22 @@ app = FastAPI(title="Agent MCP Hub", lifespan=lifespan)
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
-    if MCP_AUTH_TOKEN:
-        auth = request.headers.get("authorization", "")
-        if auth != f"Bearer {MCP_AUTH_TOKEN}":
-            return JSONResponse({"detail": "Unauthorized MCP hub token"}, status_code=401)
-    return await call_next(request)
+    # Fail-closed: bila token internal belum dikonfigurasi, tolak seluruh akses.
+    if not MCP_AUTH_TOKEN:
+        return JSONResponse(
+            {"detail": "MCP hub auth token belum dikonfigurasi (fail-closed)."},
+            status_code=503,
+        )
+    auth = request.headers.get("authorization", "")
+    expected = f"Bearer {MCP_AUTH_TOKEN}"
+    if not secrets.compare_digest(auth, expected):
+        return JSONResponse({"detail": "Unauthorized MCP hub token"}, status_code=401)
+    actor = (request.headers.get("x-actor-id") or "").strip().lower()
+    token = _ACTOR_CTX.set(actor)
+    try:
+        return await call_next(request)
+    finally:
+        _ACTOR_CTX.reset(token)
 
 
 @app.get("/health")
@@ -266,7 +283,10 @@ async def list_workspace_files(subdir: str = ".") -> str:
 
 @office_mcp.tool()
 async def search_knowledge_base(query: str, owner_id: str = "global", top_k: int = 4) -> str:
-    """Cari potongan dokumen knowledge base milik user & global."""
+    """Cari potongan dokumen knowledge base milik user & global (scope owner diambil dari actor)."""
+    actor = _ACTOR_CTX.get()
+    if not actor:
+        return "Akses RAG ditolak: konteks actor tidak tersedia (fail-closed)."
     if not rag_pool or not embedder:
         return "RAG pool belum siap."
     vec = (await asyncio.to_thread(lambda: [v.tolist() for v in embedder.embed([query])]))[0]
@@ -281,7 +301,7 @@ async def search_knowledge_base(query: str, owner_id: str = "global", top_k: int
             ORDER BY c.embedding <=> $2::vector
             LIMIT $3
             """,
-            owner_id,
+            actor,
             q_vec,
             max(1, min(top_k, 8)),
         )
@@ -514,13 +534,15 @@ async def read_repo_file(repo_url: str, file_path: str, start_line: int = 1, end
 @devsecops_sandbox_mcp.tool()
 async def audit_web_target(target_url: str, auth_ref: str = "") -> str:
     """Audit keamanan endpoint website publik (anti-SSRF): TLS, CSP parser, security headers, cookies, CORS, sensitive paths, 10 JS chunks & auto-probe API routes. Teruskan handle auth_ref (cred_*) jika tersedia di konteks."""
-    return await audit_web_target_async(target_url, auth_ref=auth_ref)
+    return await audit_web_target_async(target_url, auth_ref=auth_ref, owner_id=_ACTOR_CTX.get())
 
 
 @devsecops_sandbox_mcp.tool()
 async def probe_web_endpoint(target_url: str, method: str = "GET", checks: str = "methods,cors,reflection,headers,authz", auth_ref: str = "") -> str:
     """Uji aktif non-destruktif pada endpoint publik tertentu (AuthZ differential check, HTTP methods, CORS, header/cache, input reflection). Teruskan handle auth_ref (cred_*) jika tersedia."""
-    return await probe_web_endpoint_async(target_url, method=method, checks=checks, auth_ref=auth_ref)
+    return await probe_web_endpoint_async(
+        target_url, method=method, checks=checks, auth_ref=auth_ref, owner_id=_ACTOR_CTX.get()
+    )
 
 
 @devsecops_sandbox_mcp.tool()
@@ -585,10 +607,25 @@ class _EphemeralLoginReq(_VaultBaseModel):
 def _verify_internal_mcp_token(authorization: str | None) -> None:
     expected = os.getenv("MCP_AUTH_TOKEN", "").strip()
     if not expected:
-        return
+        raise _VaultHTTPException(
+            status_code=503, detail="MCP hub auth token belum dikonfigurasi (fail-closed)."
+        )
     token = (authorization or "").replace("Bearer ", "", 1).strip()
     if not token or not _vault_secrets.compare_digest(token, expected):
         raise _VaultHTTPException(status_code=401, detail="Unauthorized internal MCP call")
+
+
+def _verify_owner_binding(req_owner: str) -> str:
+    """Pastikan owner_id pada body sesuai dengan actor dari header X-Actor-Id."""
+    actor = _ACTOR_CTX.get()
+    owner = (req_owner or "").strip().lower()
+    if not actor:
+        raise _VaultHTTPException(
+            status_code=403, detail="Konteks actor tidak tersedia; binding kepemilikan gagal (fail-closed)."
+        )
+    if owner != actor:
+        raise _VaultHTTPException(status_code=403, detail="owner_id tidak cocok dengan actor pemanggil.")
+    return owner
 
 
 @app.post("/internal/ephemeral-auth")
@@ -597,8 +634,9 @@ async def create_ephemeral_auth_endpoint(
     authorization: str | None = _VaultHeader(default=None),
 ):
     _verify_internal_mcp_token(authorization)
+    owner = _verify_owner_binding(req.owner_id)
     try:
-        return store_ephemeral_auth(req.owner_id, req.target_url, req.auth_header, req.ttl_sec)
+        return store_ephemeral_auth(owner, req.target_url, req.auth_header, req.ttl_sec)
     except ValueError as e:
         raise _VaultHTTPException(status_code=400, detail=str(e))
 
@@ -609,9 +647,10 @@ async def create_ephemeral_login_endpoint(
     authorization: str | None = _VaultHeader(default=None),
 ):
     _verify_internal_mcp_token(authorization)
+    owner = _verify_owner_binding(req.owner_id)
     try:
         return await exchange_login_to_vault(
-            req.owner_id, req.login_url, req.payload_json, req.target_url, req.ttl_sec
+            owner, req.login_url, req.payload_json, req.target_url, req.ttl_sec
         )
     except ValueError as e:
         raise _VaultHTTPException(status_code=400, detail=str(e))
@@ -623,4 +662,9 @@ async def delete_ephemeral_auth_endpoint(
     authorization: str | None = _VaultHeader(default=None),
 ):
     _verify_internal_mcp_token(authorization)
-    return {"revoked": revoke_ephemeral_auth(auth_ref)}
+    owner = _ACTOR_CTX.get()
+    if not owner:
+        raise _VaultHTTPException(
+            status_code=403, detail="Konteks actor tidak tersedia; revoke ditolak (fail-closed)."
+        )
+    return {"revoked": revoke_ephemeral_auth(auth_ref, owner_id=owner)}

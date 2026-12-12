@@ -1,14 +1,17 @@
 import ipaddress
 import json
+import logging
+import os
 import re
 import secrets
 import socket
 import time
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional
 
 import httpx
+from cryptography.fernet import Fernet
 
 USER_AGENT = "EngineeringTeam-QA-Scanner/1.2 (+authorized-security-test)"
 
@@ -20,14 +23,47 @@ BLOCKED_AUTH_PATH_FRAGMENTS = (
 
 SENSITIVE_HEADER_KEYS = ("authorization", "cookie", "x-api-key")
 
+# Port layanan internal (SSH, DB, cache, docker API) yang diblokir untuk menekan
+# risiko SSRF ke layanan yang terekspos pada IP publik target.
+BLOCKED_PUBLIC_PORTS = frozenset({
+    21, 22, 23, 25, 53, 465, 587, 993, 995,
+    1433, 1521, 2375, 2376, 3306, 5432, 6379,
+    27017, 27018, 9200, 9300, 11211,
+})
+
+logger = logging.getLogger("auth-vault")
+
+_fernet: Optional[Fernet] = None
+
+
+def _vault_fernet() -> Fernet:
+    """Fernet untuk enkripsi kredensial at-rest di dalam memori vault."""
+    global _fernet
+    if _fernet is None:
+        raw = os.getenv("VAULT_ENCRYPTION_KEY", "").strip()
+        try:
+            _fernet = Fernet(raw.encode("utf-8")) if raw else Fernet(Fernet.generate_key())
+        except Exception as e:
+            logger.warning("VAULT_ENCRYPTION_KEY tidak valid, memakai key ephemeral: %s", e)
+            _fernet = Fernet(Fernet.generate_key())
+    return _fernet
+
+
+def _encrypt_payload(obj: Any) -> str:
+    return _vault_fernet().encrypt(json.dumps(obj).encode("utf-8")).decode("utf-8")
+
+
+def _decrypt_payload(token: str) -> Any:
+    return json.loads(_vault_fernet().decrypt(token.encode("utf-8")).decode("utf-8"))
+
 
 @dataclass
 class EphemeralAuthEntry:
     ref: str
     owner_id: str
     allowed_origin: str
-    headers: dict[str, str]
-    secret_values: list[str]
+    headers_enc: str
+    secrets_enc: str
     expires_at: float
 
 
@@ -60,7 +96,19 @@ def validate_public_url(raw_url: str) -> tuple[str, str, int]:
     if "." not in host and not is_ip_public(host):
         raise ValueError("Hostname internal/single-label diblokir oleh kebijakan anti-SSRF.")
 
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+    if ip_literal is not None and not is_ip_public(str(ip_literal)):
+        raise ValueError("Target IP langsung menuju alamat non-publik diblokir anti-SSRF.")
+
+    if parsed.username or parsed.password:
+        raise ValueError("URL dengan kredensial userinfo (user:pass@host) diblokir anti-SSRF.")
+
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if port in BLOCKED_PUBLIC_PORTS:
+        raise ValueError(f"Port {port} diblokir oleh kebijakan anti-SSRF.")
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as e:
@@ -148,10 +196,10 @@ def store_ephemeral_auth(owner_id: str, target_url: str, auth_header: str, ttl_s
     ttl = max(30, min(int(ttl_sec), 300))
     _VAULT[ref] = EphemeralAuthEntry(
         ref=ref,
-        owner_id=owner_id,
+        owner_id=(owner_id or "").strip(),
         allowed_origin=origin,
-        headers=headers,
-        secret_values=secret_values,
+        headers_enc=_encrypt_payload(headers),
+        secrets_enc=_encrypt_payload(secret_values),
         expires_at=time.monotonic() + ttl,
     )
     return {
@@ -294,10 +342,10 @@ async def exchange_login_to_vault(
     unique_secrets = sorted({s for s in secrets_list if len(s) >= 8}, key=len, reverse=True)
     _VAULT[ref] = EphemeralAuthEntry(
         ref=ref,
-        owner_id=owner_id,
+        owner_id=(owner_id or "").strip(),
         allowed_origin=pin_origin,
-        headers=headers,
-        secret_values=unique_secrets,
+        headers_enc=_encrypt_payload(headers),
+        secrets_enc=_encrypt_payload(unique_secrets),
         expires_at=time.monotonic() + ttl,
     )
     cookie_audit = _audit_login_set_cookies(resp)
@@ -310,7 +358,11 @@ async def exchange_login_to_vault(
     }
 
 
-def resolve_ephemeral_auth(auth_ref: str, request_url: str) -> tuple[dict[str, str], list[str]]:
+def resolve_ephemeral_auth(
+    auth_ref: str,
+    request_url: str,
+    owner_id: Optional[str] = None,
+) -> tuple[dict[str, str], list[str]]:
     _purge_expired()
     ref = (auth_ref or "").strip()
     if not ref:
@@ -321,6 +373,12 @@ def resolve_ephemeral_auth(auth_ref: str, request_url: str) -> tuple[dict[str, s
     if not entry:
         raise ValueError("AUTH_GUARD: Handle auth_ref tidak valid atau sudah kedaluwarsa/dihapus.")
 
+    owner = (owner_id or "").strip()
+    if not owner:
+        raise ValueError("AUTH_GUARD: Konteks pemilik (actor) tidak tersedia; akses vault ditolak.")
+    if entry.owner_id != owner:
+        raise ValueError("AUTH_GUARD: Handle auth_ref dimiliki pengguna lain; akses vault ditolak.")
+
     req_origin = extract_origin(request_url)
     if req_origin != entry.allowed_origin:
         raise ValueError(
@@ -328,11 +386,25 @@ def resolve_ephemeral_auth(auth_ref: str, request_url: str) -> tuple[dict[str, s
         )
     if is_blocked_auth_path(request_url):
         raise ValueError("AUTH_GUARD: Path logout/destruktif diblokir saat sesi authenticated aktif.")
-    return dict(entry.headers), list(entry.secret_values)
+
+    headers = _decrypt_payload(entry.headers_enc)
+    secrets_list = _decrypt_payload(entry.secrets_enc)
+    if not isinstance(headers, dict):
+        headers = {}
+    if not isinstance(secrets_list, list):
+        secrets_list = []
+    return dict(headers), [str(s) for s in secrets_list]
 
 
-def revoke_ephemeral_auth(auth_ref: str) -> bool:
-    return _VAULT.pop((auth_ref or "").strip(), None) is not None
+def revoke_ephemeral_auth(auth_ref: str, owner_id: Optional[str] = None) -> bool:
+    ref = (auth_ref or "").strip()
+    entry = _VAULT.get(ref)
+    if not entry:
+        return False
+    owner = (owner_id or "").strip()
+    if owner and entry.owner_id != owner:
+        return False
+    return _VAULT.pop(ref, None) is not None
 
 
 def redact_secrets(text: str, secret_values: list[str]) -> str:

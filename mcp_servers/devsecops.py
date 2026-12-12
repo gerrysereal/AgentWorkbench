@@ -4,6 +4,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from exec_policy import ExecutionDenied, MAX_OUTPUT_CHARS, run_command
+
 SAST_RULES: list[tuple[str, str, re.Pattern[str]]] = [
     ("HIGH", "Hardcoded Secret / Token", re.compile(r"""(?i)(api[_-]?key|secret[_-]?key|password|passwd|auth[_-]?token)\s*[:=]\s*["'][A-Za-z0-9_\-./+=]{12,}["']""")),
     ("HIGH", "Command Execution / Shell", re.compile(r"""\b(os\.system|subprocess\.(?:run|Popen|call|check_output)|child_process\.exec|eval\(|exec\()\b""")),
@@ -26,12 +28,16 @@ def _rel_path(raw_path: str, workspace_root: Path) -> str:
 
 def _run_cmd(cmd: list[str], cwd: Path, timeout_sec: int = 60) -> str:
     try:
-        proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout_sec)
-        out = (proc.stdout or "").strip()
-        err = (proc.stderr or "").strip()
+        proc = run_command(cmd, cwd, timeout_sec)
+        out = (proc.stdout or "").strip()[:MAX_OUTPUT_CHARS]
+        err = (proc.stderr or "").strip()[:MAX_OUTPUT_CHARS]
+        if not out and not err:
+            return "(bersih / tidak ada temuan)"
         if out and err:
             return f"{out}\n{err}"
-        return out or err or "(bersih / tidak ada temuan)"
+        return out or err
+    except ExecutionDenied as e:
+        return f"Eksekusi ditolak (exec-policy): {e}"
     except FileNotFoundError:
         return f"Tool {cmd[0]} tidak tersedia."
     except subprocess.TimeoutExpired:

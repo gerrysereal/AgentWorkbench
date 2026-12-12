@@ -46,6 +46,7 @@ services:
       DATABASE_RO_URL: postgresql://${POSTGRES_RO_USER}:${POSTGRES_RO_PASSWORD}@postgres:5432/${POSTGRES_DB}
       DOCKER_HOST: tcp://docker-proxy:2375
       WORKSPACE_ROOT: /workspace
+      VAULT_ENCRYPTION_KEY: ${VAULT_ENCRYPTION_KEY:-}
     volumes:
       - ./workspace:/workspace:ro
       - fastembed_cache:/cache

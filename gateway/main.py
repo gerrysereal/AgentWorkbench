@@ -530,7 +530,11 @@ async def _mint_ephemeral_auth(
     if not has_header and not has_login:
         return None
 
-    headers = {"Authorization": f"Bearer {MCP_AUTH_TOKEN}"} if MCP_AUTH_TOKEN else {}
+    if not MCP_AUTH_TOKEN:
+        raise HTTPException(status_code=503, detail="MCP_AUTH_TOKEN belum dikonfigurasi (fail-closed).")
+    headers = {"Authorization": f"Bearer {MCP_AUTH_TOKEN}"}
+    if actor.user_id:
+        headers["X-Actor-Id"] = actor.user_id
     async with httpx.AsyncClient(timeout=18.0) as client:
         if has_header:
             if not target_url:
@@ -562,10 +566,12 @@ async def _mint_ephemeral_auth(
     return resp.json()
 
 
-async def _revoke_ephemeral_auth(auth_ref: Optional[str]) -> None:
+async def _revoke_ephemeral_auth(auth_ref: Optional[str], owner_id: str = "") -> None:
     if not auth_ref:
         return
     headers = {"Authorization": f"Bearer {MCP_AUTH_TOKEN}"} if MCP_AUTH_TOKEN else {}
+    if owner_id:
+        headers["X-Actor-Id"] = owner_id
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             await client.delete(f"{MCP_BASE_URL}/internal/ephemeral-auth/{auth_ref}", headers=headers)
@@ -715,6 +721,10 @@ def _prepare_execution(
         domain, req.task, req.context_data, req.use_tools, req.mode, history
     )
     headers = {"Authorization": f"Bearer {MCP_AUTH_TOKEN}"} if MCP_AUTH_TOKEN else {}
+    if not MCP_AUTH_TOKEN and (req.use_tools or sandbox_mount):
+        raise HTTPException(status_code=503, detail="MCP_AUTH_TOKEN belum dikonfigurasi (fail-closed).")
+    if actor.user_id:
+        headers["X-Actor-Id"] = actor.user_id
 
     if req.use_tools:
         mount = "database-meta" if (domain == "database" and actor.policy.db_meta_only) else domain
@@ -851,7 +861,7 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
         )
         raise HTTPException(status_code=502, detail=str(friendly))
     finally:
-        await _revoke_ephemeral_auth(auth_ref)
+        await _revoke_ephemeral_auth(auth_ref, actor.user_id)
 
 
 @app.post("/v1/agent/stream")
@@ -982,7 +992,7 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
             )
             yield _sse("error", {"status": 502, "detail": str(friendly)})
         finally:
-            await _revoke_ephemeral_auth(auth_ref)
+            await _revoke_ephemeral_auth(auth_ref, actor.user_id)
 
     return StreamingResponse(event_gen(), media_type="text/event-stream")
 
