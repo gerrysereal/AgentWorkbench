@@ -38,6 +38,14 @@ export class Config {
     return this.section().get<number>("usageWindowHours") || 24;
   }
 
+  get includeWorkspaceContext(): boolean {
+    return this.section().get<boolean>("includeWorkspaceContext") ?? true;
+  }
+
+  get contextMaxChars(): number {
+    return this.section().get<number>("contextMaxChars") || 1500;
+  }
+
   async getApiKey(): Promise<string | undefined> {
     return this.context.secrets.get(SECRET_API_KEY);
   }

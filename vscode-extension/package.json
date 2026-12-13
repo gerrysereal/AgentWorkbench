@@ -2,7 +2,7 @@
   "name": "agentworkbench-vscode",
   "displayName": "AgentWorkbench",
   "description": "Chat dengan agent multi-domain AgentWorkbench di dalam VS Code: streaming, pemilihan model, dan usage.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "agentworkbench",
   "license": "MIT",
   "engines": {
@@ -60,7 +60,14 @@
       { "command": "agentworkbench.selectModel", "title": "AgentWorkbench: Select Model" },
       { "command": "agentworkbench.refreshUsage", "title": "AgentWorkbench: Refresh Usage" },
       { "command": "agentworkbench.setBaseUrl", "title": "AgentWorkbench: Set Gateway URL" },
-      { "command": "agentworkbench.newChat", "title": "AgentWorkbench: New Chat" }
+      { "command": "agentworkbench.newChat", "title": "AgentWorkbench: New Chat" },
+      { "command": "agentworkbench.workspaceContext", "title": "AgentWorkbench: Show Workspace Context" },
+      { "command": "agentworkbench.readFile", "title": "AgentWorkbench: Open Workspace File" },
+      { "command": "agentworkbench.searchCode", "title": "AgentWorkbench: Search Code" },
+      { "command": "agentworkbench.diagnostics", "title": "AgentWorkbench: Show Diagnostics" },
+      { "command": "agentworkbench.applyResponse", "title": "AgentWorkbench: Apply Response (Diff Review)" },
+      { "command": "agentworkbench.runCommand", "title": "AgentWorkbench: Run Terminal Command" },
+      { "command": "agentworkbench.runTests", "title": "AgentWorkbench: Run Tests" }
     ],
     "configuration": {
       "title": "AgentWorkbench",
@@ -93,6 +100,54 @@
           "minimum": 1,
           "maximum": 720,
           "description": "Jendela waktu untuk tampilan usage."
+        },
+        "agentworkbench.includeWorkspaceContext": {
+          "type": "boolean",
+          "default": true,
+          "description": "Sertakan ringkasan workspace (folder, file aktif, selection, diagnostik) ke chat."
+        },
+        "agentworkbench.contextMaxChars": {
+          "type": "number",
+          "default": 1500,
+          "minimum": 200,
+          "maximum": 8000,
+          "description": "Batas karakter blok workspace context."
+        },
+        "agentworkbench.commandTimeoutSec": {
+          "type": "number",
+          "default": 120,
+          "minimum": 5,
+          "maximum": 3600,
+          "description": "Timeout perintah terminal/test (detik)."
+        },
+        "agentworkbench.allowedCommands": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [
+            "npm", "npx", "pnpm", "yarn", "node", "tsc", "eslint", "prettier",
+            "python", "python3", "pytest", "pip", "poetry", "uv",
+            "go", "cargo", "rustc", "make", "cmake", "dotnet", "java", "mvn", "gradle",
+            "git", "bash", "sh", "zsh"
+          ],
+          "description": "Allowlist binary yang boleh dijalankan (tanpa shell)."
+        },
+        "agentworkbench.approvals.terminal": {
+          "type": "string",
+          "enum": ["ask", "allow", "deny"],
+          "default": "ask",
+          "description": "Kebijakan approval untuk eksekusi perintah terminal."
+        },
+        "agentworkbench.approvals.tests": {
+          "type": "string",
+          "enum": ["ask", "allow", "deny"],
+          "default": "ask",
+          "description": "Kebijakan approval untuk test runner."
+        },
+        "agentworkbench.approvals.fileEdit": {
+          "type": "string",
+          "enum": ["ask", "allow", "deny"],
+          "default": "ask",
+          "description": "Kebijakan approval untuk penerapan edit file (diff review)."
         }
       }
     }

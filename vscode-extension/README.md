@@ -11,6 +11,16 @@ Integrasi native VS Code untuk **AgentWorkbench**: sidebar chat, streaming SSE, 
 - **Usage display** dari `GET /v1/usage` (token, request, cache, biaya, sisa budget), auto-refresh tiap 60s.
 - **Stop generation** (AbortController) dan **New Chat**.
 
+## Local Coding Execution (0.2.0)
+
+- **Workspace context**: blok `<workspace_context>` (folder, file aktif, open files, selection, diagnostik) otomatis dikirim ke chat (dapat dimatikan).
+- **File reader & code search**: buka file workspace / cari regex-teks dengan cepat.
+- **Diagnostics**: ringkasan error/warning aktif.
+- **File editing + diff review**: command `Apply Response (Diff Review)` menampilkan `vscode.diff` lalu menerapkan setelah approval.
+- **Terminal executor**: allowlist binary, **tanpa shell**, timeout, environment tersanitasi, approval modal.
+- **Test runner**: deteksi otomatis (`npm test`, `go test ./...`, `cargo test`, `pytest`) lalu jalankan.
+- **Approval manager**: kebijakan per operasi `ask|allow|deny` untuk terminal/tests/fileEdit.
+
 ## Prasyarat
 
 1. Gateway AgentWorkbench berjalan dan reachable (mis. `http://127.0.0.1:8000`).
@@ -31,6 +41,20 @@ Atau lewat Command Palette:
 - `AgentWorkbench: Refresh Usage`
 - `AgentWorkbench: Set Gateway URL`
 - `AgentWorkbench: New Chat`
+- `AgentWorkbench: Show Workspace Context`
+- `AgentWorkbench: Open Workspace File`
+- `AgentWorkbench: Search Code`
+- `AgentWorkbench: Show Diagnostics`
+- `AgentWorkbench: Apply Response (Diff Review)`
+- `AgentWorkbench: Run Terminal Command`
+- `AgentWorkbench: Run Tests`
+
+## Keamanan eksekusi lokal
+
+- Terminal dijalankan **tanpa shell** (`shell: false`) dan menolak metacharacter (`; & | < > \` $()`).
+- Binary harus ada di `agentworkbench.allowedCommands`.
+- Setiap eksekusi/edit melewati **approval** (default `ask`); kebijakan dapat diubah per operasi.
+- Environment disanitasi (tidak mewariskan API key/secret host).
 
 ## Settings
 
@@ -41,6 +65,13 @@ Atau lewat Command Palette:
 | `agentworkbench.maxTokens` | `1024` | Token maksimum per balasan |
 | `agentworkbench.stream` | `true` | Aktifkan streaming SSE |
 | `agentworkbench.usageWindowHours` | `24` | Jendela usage |
+| `agentworkbench.includeWorkspaceContext` | `true` | Sertakan workspace context ke chat |
+| `agentworkbench.contextMaxChars` | `1500` | Batas karakter context |
+| `agentworkbench.commandTimeoutSec` | `120` | Timeout perintah/test |
+| `agentworkbench.allowedCommands` | allowlist default | Binary yang boleh dijalankan |
+| `agentworkbench.approvals.terminal` | `ask` | Approval terminal |
+| `agentworkbench.approvals.tests` | `ask` | Approval test runner |
+| `agentworkbench.approvals.fileEdit` | `ask` | Approval edit file |
 
 ## Development
 

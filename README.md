@@ -233,7 +233,7 @@ Lakukan authenticated security audit pada https://<DOMAIN_TARGET>/ dengan fokus:
 
 ## VS Code Extension
 
-Ekstensi native ada di `vscode-extension/` (TypeScript + WebviewView). Fitur MVP: sidebar chat, streaming SSE, model selector, autentikasi API key via SecretStorage, usage display, dan fondasi packaging VSIX/Marketplace.
+Ekstensi native ada di `vscode-extension/` (TypeScript + WebviewView). Fitur MVP: sidebar chat, streaming SSE, model selector, autentikasi API key via SecretStorage, usage display, dan fondasi packaging VSIX/Marketplace. Sejak 0.2.0 ekstensi juga menyediakan **Local Coding Execution**: workspace context, file reader/code search, diagnostics, diff-reviewed file editing, terminal executor ber-allowlist tanpa shell, test runner, dan approval manager.
 
 ```bash
 cd vscode-extension

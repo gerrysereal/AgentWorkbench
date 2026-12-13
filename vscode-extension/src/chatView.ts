@@ -11,8 +11,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private messages: ChatMessage[] = [];
   private currentModel: string;
   private abort?: AbortController;
+  private lastAssistantText = "";
 
-  constructor(private readonly context: vscode.ExtensionContext, private readonly config: Config) {
+  constructor(
+    private readonly context: vscode.ExtensionContext,
+    private readonly config: Config,
+    private readonly getContextBlock?: () => Promise<string>
+  ) {
     this.currentModel = config.defaultModel;
   }
 
@@ -68,8 +73,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     void this.view?.webview.postMessage(message);
   }
 
+  public getLastAssistant(): string {
+    return this.lastAssistantText;
+  }
+
   public newChat(): void {
     this.messages = [];
+    this.lastAssistantText = "";
     this.post({ type: "clear" });
   }
 
@@ -142,12 +152,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.post({ type: "assistant_start" });
     const client = new GatewayClient(this.config.baseUrl, key);
     this.abort = new AbortController();
+    let outgoing: ChatMessage[] = this.messages.slice();
+    if (this.config.includeWorkspaceContext && this.getContextBlock) {
+      try {
+        const contextBlock = await this.getContextBlock();
+        if (contextBlock) {
+          outgoing = [{ role: "system", content: contextBlock }, ...outgoing];
+        }
+      } catch {
+        // abaikan kegagalan context
+      }
+    }
     let content = "";
     try {
       if (this.config.stream) {
         for await (const delta of client.streamChat(
           this.currentModel,
-          this.messages,
+          outgoing,
           this.config.maxTokens,
           this.abort.signal
         )) {
@@ -155,9 +176,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.post({ type: "delta", text: delta });
         }
       } else {
-        content = await client.chat(this.currentModel, this.messages, this.config.maxTokens);
+        content = await client.chat(this.currentModel, outgoing, this.config.maxTokens);
         this.post({ type: "delta", text: content });
       }
+      this.lastAssistantText = content;
       this.messages.push({ role: "assistant", content });
       this.post({ type: "assistant_end", text: content });
     } catch (err) {
