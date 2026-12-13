@@ -36,6 +36,7 @@ vscode-extension/*.vsix
 *.vsix
 
 # === Runtime Workspace, Data & Backups ===
+backups/
 workspace/*
 !workspace/.gitkeep
 *.log

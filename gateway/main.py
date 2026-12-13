@@ -59,7 +59,7 @@ from tenants import TenantManager
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("agent-gateway")
 
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.16.0"
 GATEWAY_API_KEY = os.getenv("GATEWAY_API_KEY", "").strip()
 MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
 MCP_BASE_URL = os.getenv("MCP_BASE_URL", "http://mcp-hub:8001").rstrip("/")

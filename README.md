@@ -231,6 +231,14 @@ Lakukan authenticated security audit pada https://<DOMAIN_TARGET>/ dengan fokus:
 
 4. Tindak lanjuti daftar *Coverage Gap* (endpoint mutasi, rate limiting, session revocation) menggunakan pengujian manual terisolasi di luar guard read-only.
 
+## Production & CI
+
+- **CI**: `.github/workflows/ci.yml` — syntax check, unit test backend (gateway + mcp-hub), typecheck & build ekstensi VS Code.
+- **Healthcheck**: Docker Compose memeriksa `gateway /health` dan `mcp-hub /health` (dengan token internal); gateway menunggu `mcp-hub` healthy.
+- **Backup / restore**: `scripts/backup.sh` (pg_dump → `.sql.gz`, opsi `INCLUDE_WORKSPACE=1`) dan `scripts/restore.sh <file>`.
+- **Release**: `scripts/build-release.sh` (syntax check, VSIX, docker build).
+- **Versi**: `APP_VERSION` gateway dan `web/package.json` diselaraskan (2.16.0).
+
 ## MCP Hybrid Integration
 
 Selain mount builtin di `mcp-hub`, gateway menyediakan **MCP registry** untuk server eksternal:
@@ -256,6 +264,15 @@ npx vsce package        # -> agentworkbench-vscode-0.1.0.vsix
 Ekstensi memakai endpoint gateway: `GET /v1/models`, `POST /v1/chat/completions` (SSE), dan `GET /v1/usage`. Login diverifikasi terhadap `/v1/models` sebelum API key disimpan.
 
 ## Riwayat Pengembangan (Changelog)
+
+### v2.16 — Production Hardening & Deployment
+
+- **CI**: GitHub Actions (`.github/workflows/ci.yml`) untuk unit test backend (gateway + mcp-hub) dan typecheck/build ekstensi.
+- **Dependency test minimal**: `requirements-test.txt` (tanpa dependency berat) untuk pipeline cepat.
+- **Healthcheck Compose**: gateway `/health` dan mcp-hub `/health` (token), gateway menunggu mcp-hub healthy.
+- **Backup/restore**: `scripts/backup.sh` (pg_dump gzip, opsi workspace) dan `scripts/restore.sh`.
+- **Release script**: `scripts/build-release.sh` (syntax check + VSIX + docker build).
+- **Version alignment**: `APP_VERSION` gateway dan `web/package.json` → **2.16.0**.
 
 ### v2.15 — Observability, Evaluation & Governance
 
