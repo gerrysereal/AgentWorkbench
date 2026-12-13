@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 — Billing-aware & Advanced Workbench
+
+- **Project indexing**: command "Index Workspace (Semantic)" mengirim ringkasan file ke `POST /v1/project/index`.
+- **Semantic search**: command "Search Project (Semantic)" memakai `GET /v1/project/search` dan membuka hasil.
+- **Project context**: command "Copy Project Context" menyalin konteks relevan dari `GET /v1/project/context`.
+- **Kompatibilitas**: cek `GET /health` saat login; peringatan bila gateway < `2.18.0`.
+- Menghormati kuota billing gateway (BYOK/plan) — error 402 diteruskan ke UI.
+- Memerlukan gateway **2.18.0+**.
+
 ## 0.2.0 — Local Coding Execution
 
 - Workspace context otomatis (folder, file aktif, open files, selection, diagnostik) disuntikkan ke chat.

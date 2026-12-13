@@ -2,7 +2,7 @@
   "name": "agentworkbench-vscode",
   "displayName": "AgentWorkbench",
   "description": "Chat dengan agent multi-domain AgentWorkbench di dalam VS Code: streaming, pemilihan model, dan usage.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "agentworkbench",
   "license": "MIT",
   "engines": {
@@ -31,7 +31,10 @@
   "main": "./dist/extension.js",
   "activationEvents": [
     "onView:agentworkbench.chat",
-    "onCommand:agentworkbench.login"
+    "onCommand:agentworkbench.login",
+    "onCommand:agentworkbench.indexWorkspace",
+    "onCommand:agentworkbench.searchProject",
+    "onCommand:agentworkbench.projectContext"
   ],
   "contributes": {
     "viewsContainers": {
@@ -67,7 +70,10 @@
       { "command": "agentworkbench.diagnostics", "title": "AgentWorkbench: Show Diagnostics" },
       { "command": "agentworkbench.applyResponse", "title": "AgentWorkbench: Apply Response (Diff Review)" },
       { "command": "agentworkbench.runCommand", "title": "AgentWorkbench: Run Terminal Command" },
-      { "command": "agentworkbench.runTests", "title": "AgentWorkbench: Run Tests" }
+      { "command": "agentworkbench.runTests", "title": "AgentWorkbench: Run Tests" },
+      { "command": "agentworkbench.indexWorkspace", "title": "AgentWorkbench: Index Workspace (Semantic)" },
+      { "command": "agentworkbench.searchProject", "title": "AgentWorkbench: Search Project (Semantic)" },
+      { "command": "agentworkbench.projectContext", "title": "AgentWorkbench: Copy Project Context" }
     ],
     "configuration": {
       "title": "AgentWorkbench",

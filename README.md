@@ -260,12 +260,43 @@ Ekstensi native ada di `vscode-extension/` (TypeScript + WebviewView). Fitur MVP
 cd vscode-extension
 npm install
 npm run typecheck && npm run compile
-npx vsce package        # -> agentworkbench-vscode-0.1.0.vsix
+../scripts/package-vsix.sh   # VSIX + SHA256 di artifacts/
 ```
 
 Ekstensi memakai endpoint gateway: `GET /v1/models`, `POST /v1/chat/completions` (SSE), dan `GET /v1/usage`. Login diverifikasi terhadap `/v1/models` sebelum API key disimpan.
 
+## Billing & Marketplace (Phase 11)
+
+**Centralized billing & quota** — akun billing per tenant (`billing_accounts`) dengan plan `free|pro|team|unlimited`, kuota token & biaya bulanan, saldo, dan ledger top-up. Kuota diperiksa sebelum `run`/`chat`/`responses`; pelanggaran menghasilkan **HTTP 402**. Admin mengelola plan/top-up; user melihat akun sendiri.
+
+- `GET /v1/billing/account|quota|dashboard?days=|analytics?days=|ledger`
+- `POST /v1/billing/topup` dan `POST /v1/billing/plan` (admin)
+- **Cost dashboard**: seri harian token/biaya, pemakaian per mode (`platform` vs `byok`), top model/domain, breakdown provider/model/domain.
+
+**BYOK (Bring Your Own Key)** — kredensial provider per user disimpan terenkripsi (Fernet, `MCP_CREDENTIALS_KEY`). Bila prefix model cocok (`model_prefix`), request chat/responses memakai key user dan dicatat `billing_mode=byok` (tidak membebani kuota platform). Respons API hanya mengembalikan key ter-mask.
+
+- `GET/POST /v1/byok`, `DELETE /v1/byok/{key_id}`
+
+**Marketplace & private release** — `scripts/package-vsix.sh` membuat VSIX + SHA256 di `artifacts/`; `scripts/publish-marketplace.sh` mempublikasikan via `vsce` (`VSCE_PAT`). Kebijakan kompatibilitas/update ada di `vscode-extension/MARKETPLACE.md`.
+
+## Advanced Workbench (Phase 12)
+
+- **Visual workflow builder** — `GET /workbench` (UI mandiri: workflow builder, benchmark lab, cost dashboard, tasks) + API `GET/POST /v1/workflows`, `GET/DELETE /v1/workflows/{id}`, `POST /v1/workflows/{id}/run`. Step divalidasi DAG (`depends_on`, deteksi siklus) dan dieksekusi berurutan dengan konteks hasil sebelumnya — mendukung pola **multi-agent coding** (planner → coder → reviewer).
+- **Benchmark Lab** — dataset kasus (`prompt`, `expect[]`, `model`) via `/v1/benchmarks`; run menghasilkan skor lulus/gagal dan riwayat (`/v1/benchmarks/{id}/runs`).
+- **Project indexing (semantic)** — `POST /v1/project/index` (file `{path, content}` → chunk + embedding mcp-hub → `project_index` pgvector), `GET /v1/project/search?q=`, `GET /v1/project/context?q=` (blok konteks siap-inject), `GET /v1/project/stats`, `DELETE /v1/project/index`.
+- **Advanced context optimization** — `project_context` mengembalikan chunk terdekat + sumber; ekstensi menyediakan command **Copy Project Context** untuk menyuntikkan konteks ke prompt.
+- **Background tasks** — `POST /v1/tasks` (`workflow|benchmark|index`) diproses worker in-process (klaim `FOR UPDATE SKIP LOCKED`), status via `GET /v1/tasks/{id}`, batal via `POST .../cancel`; workflow/benchmark dapat dijalankan background (`background: true`).
+
 ## Riwayat Pengembangan (Changelog)
+
+### v2.18 — Billing & Advanced Workbench
+
+- **Billing**: plan/kuota bulanan, ledger top-up, cek kuota (402), dashboard biaya + analytics provider/model/domain, pemisahan hybrid `platform` vs `byok`.
+- **BYOK**: kredensial per user terenkripsi, routing otomatis berdasarkan `model_prefix`, fallback ke platform.
+- **Marketplace**: `package-vsix.sh`, `publish-marketplace.sh`, `MARKETPLACE.md` (checklist publik, VSIX privat + checksum, kebijakan kompatibilitas/update).
+- **Workbench**: workflow DAG + eksekusi multi-step, Benchmark Lab, project indexing + semantic search/context (pgvector), background task worker, halaman visual `/workbench`.
+- **Extension 0.3.0**: index workspace, semantic search, copy project context, cek kompatibilitas `/health` (min gateway 2.18.0).
+- Versi: gateway & web **2.18.0**, extension **0.3.0**.
 
 ### v2.16 — Production Hardening & Deployment
 

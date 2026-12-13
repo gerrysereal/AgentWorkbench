@@ -29,11 +29,16 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Text
 from llm_providers import (
     GatewayModelError,
     LLMRegistry,
+    ProviderSpec,
     close_http_clients,
     failure_from,
     provider_kind_of,
 )
 import compat
+from billing import BillingManager, PLAN_LIMITS, default_plan
+from workbench import WorkbenchManager, chunk_text, score_results
+from workbench_page import render_workbench_html
+from observability import match_expected, render_prometheus
 from office_rag import build_rag_router, embed_texts, prefetch_office_context
 from optimization import (
     cache_eligible,
@@ -59,7 +64,7 @@ from tenants import TenantManager
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("agent-gateway")
 
-APP_VERSION = "2.16.0"
+APP_VERSION = "2.18.0"
 GATEWAY_API_KEY = os.getenv("GATEWAY_API_KEY", "").strip()
 MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
 MCP_BASE_URL = os.getenv("MCP_BASE_URL", "http://mcp-hub:8001").rstrip("/")
@@ -169,6 +174,8 @@ redis_client: Optional[aioredis.Redis] = None
 skills_cache: dict[str, dict[str, Any]] = {}
 tenant_manager = TenantManager(GATEWAY_API_KEY)
 mcp_registry = MCPRegistry(lambda: db_pool, MCP_BASE_URL, MCP_AUTH_TOKEN)
+billing = BillingManager(lambda: db_pool)
+workbench = WorkbenchManager(lambda: db_pool)
 
 
 def _load_skills() -> dict[str, dict[str, Any]]:
@@ -640,6 +647,8 @@ async def _log_llm_usage(
     cost_usd: float = 0.0,
     attempt: int = 1,
     fallback_used: bool = False,
+    billing_mode: str = "platform",
+    provider: str = "",
 ) -> None:
     """Event usage LLM terpadu (router/worker/tool-turn) untuk akuntansi biaya."""
     if not db_pool:
@@ -651,8 +660,8 @@ async def _log_llm_usage(
                 INSERT INTO llm_usage_events
                     (actor_id, session_id, domain, stage, model_used,
                      input_tokens, output_tokens, reasoning_tokens, total_tokens,
-                     cost_usd, attempt, fallback_used)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+                     cost_usd, attempt, fallback_used, billing_mode, provider)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
                 """,
                 actor.user_id,
                 session_id,
@@ -666,6 +675,8 @@ async def _log_llm_usage(
                 cost_usd,
                 attempt,
                 fallback_used,
+                billing_mode,
+                provider or None,
             )
     except Exception as e:
         logger.warning("LLM usage log error: %s", e)
@@ -997,6 +1008,160 @@ async def _execute_plan_steps(
     }
 
 
+async def _enforce_quota(actor: AuthenticatedActor) -> dict:
+    status = await billing.check_quota(actor.user_id, actor.role)
+    if not status["ok"]:
+        raise HTTPException(
+            status_code=402,
+            detail=(
+                "Kuota billing bulanan terlampaui "
+                f"(tokens {status['used_tokens']}/{status['token_quota'] or 'unlimited'}, "
+                f"cost ${status['used_cost']}/${status['cost_quota'] or 'unlimited'})."
+            ),
+        )
+    return status
+
+
+async def _resolve_compat_model(actor: AuthenticatedActor, model_spec: str):
+    """Pilih model: BYOK user bila prefix cocok, jika tidak platform."""
+    requested = llm_registry.split_spec(model_spec)[1] if model_spec else FAST_CHAIN[0]
+    byok = await billing.resolve_byok(actor.user_id, requested)
+    if byok and byok.get("api_key"):
+        try:
+            registry = LLMRegistry([
+                ProviderSpec(
+                    name=byok["provider"], kind=byok.get("kind", "openai"),
+                    base_url=byok.get("base_url", ""), api_key=byok["api_key"],
+                )
+            ])
+            model = registry.build(f"{byok['provider']}:{requested}")
+            return model, requested, "byok", byok["provider"]
+        except Exception as e:
+            logger.warning("BYOK build gagal, fallback platform: %s", e)
+    model = llm_registry.build(model_spec) if model_spec else fast_model
+    provider = llm_registry.split_spec(model_spec)[0] if model_spec else llm_registry.default_name
+    return model, requested, "platform", provider
+
+
+async def _lookup_limits(owner_id: str) -> tuple[str, int, int]:
+    if not db_pool:
+        return "viewer", DEFAULT_ROLE_LIMITS["viewer"][0], DEFAULT_ROLE_LIMITS["viewer"][1]
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT role, rpm_limit, daily_token_budget FROM gateway_users WHERE user_id=$1", owner_id
+        )
+    if not row:
+        return "viewer", DEFAULT_ROLE_LIMITS["viewer"][0], DEFAULT_ROLE_LIMITS["viewer"][1]
+    return row["role"], int(row["rpm_limit"]), int(row["daily_token_budget"])
+
+
+def _actor_for_task(owner_id: str, role: str, rpm: int, budget: int) -> AuthenticatedActor:
+    policy = ROLE_POLICIES.get(role, ROLE_POLICIES["viewer"])
+    return AuthenticatedActor(
+        user_id=owner_id, display_name=owner_id, role=role, policy=policy,
+        rpm_limit=rpm, daily_token_budget=budget, source="task",
+    )
+
+
+async def _run_workflow(actor: AuthenticatedActor, workflow: dict, model_spec: str = "fast") -> dict:
+    model_spec = _resolve_model_spec(model_spec)
+    outputs: list[dict] = []
+    context = ""
+    for step in workflow.get("steps", []):
+        prompt = str(step.get("prompt") or "")
+        if context:
+            prompt += f"\n\n<previous_outputs>\n{context[-3000:]}\n</previous_outputs>"
+        res = await _compat_generate(
+            actor, model_spec=model_spec,
+            system_prompt=f"Anda mengeksekusi workflow '{workflow.get('name','workflow')}' step '{step.get('id')}'.",
+            task=prompt, history_turns=[], max_tokens=int(step.get("max_tokens", 800)),
+            session_id=f"wf-{workflow.get('id','')}", domain=str(step.get("domain") or "code"),
+        )
+        outputs.append({"id": step.get("id"), "output": res["content"], "model": res["model"], "tokens": res["tot_tok"]})
+        context += f"\n[{step.get('id')}]\n{res['content']}"
+    return {"workflow_id": workflow.get("id"), "name": workflow.get("name"),
+            "steps": outputs, "total_tokens": sum(o["tokens"] for o in outputs)}
+
+
+async def _run_benchmark(actor: AuthenticatedActor, benchmark: dict) -> dict:
+    results: list[dict] = []
+    for case in benchmark.get("cases", []):
+        try:
+            res = await _compat_generate(
+                actor, model_spec=_resolve_model_spec(str(case.get("model") or "fast")),
+                system_prompt="", task=str(case.get("prompt") or ""), history_turns=[],
+                max_tokens=int(case.get("max_tokens", 256)),
+                session_id=f"bm-{benchmark.get('id','')}", domain="code",
+            )
+            ok, missing = match_expected(res["content"], case.get("expect", []))
+            results.append({"name": case.get("name"), "ok": ok, "missing": missing, "output": res["content"][:400]})
+        except Exception as e:
+            results.append({"name": case.get("name"), "ok": False, "error": str(e)[:200]})
+    return {"results": results, **score_results(results)}
+
+
+async def _index_files(actor: AuthenticatedActor, files: list[dict]) -> dict:
+    indexed = 0
+    chunks_total = 0
+    for item in files[:200]:
+        path = str(item.get("path") or "").strip()
+        content = str(item.get("content") or "")
+        if not path or not content.strip():
+            continue
+        chunks = chunk_text(content, 800, 100)[:20]
+        if not chunks:
+            continue
+        vectors = await embed_texts(MCP_BASE_URL, MCP_AUTH_TOKEN, chunks)
+        if len(vectors) != len(chunks):
+            continue
+        payload = [
+            (idx, chunk, "[" + ",".join(f"{v:.6f}" for v in vectors[idx]) + "]")
+            for idx, chunk in enumerate(chunks)
+        ]
+        await workbench.replace_file_index(actor.user_id, path, payload)
+        indexed += 1
+        chunks_total += len(payload)
+    return {"files_indexed": indexed, "chunks": chunks_total}
+
+
+async def _background_worker() -> None:
+    while True:
+        try:
+            task = await workbench.claim_next_task()
+            if not task:
+                await asyncio.sleep(2)
+                continue
+            role, rpm, budget = await _lookup_limits(task["owner_id"])
+            actor = _actor_for_task(task["owner_id"], role, rpm, budget)
+            payload = task.get("payload") or {}
+            try:
+                if task["kind"] == "workflow":
+                    wf = await workbench.get_workflow(task["owner_id"], str(payload.get("workflow_id") or ""))
+                    if not wf:
+                        raise ValueError("Workflow tidak ditemukan.")
+                    result = await _run_workflow(actor, wf, str(payload.get("model") or "fast"))
+                elif task["kind"] == "benchmark":
+                    bm = await workbench.get_benchmark(task["owner_id"], str(payload.get("benchmark_id") or ""))
+                    if not bm:
+                        raise ValueError("Benchmark tidak ditemukan.")
+                    run = await _run_benchmark(actor, bm)
+                    saved = await workbench.save_benchmark_run(task["owner_id"], bm["id"], run["results"])
+                    result = {"summary": saved, "results": run["results"]}
+                elif task["kind"] == "index":
+                    result = await _index_files(actor, list(payload.get("files") or []))
+                else:
+                    raise ValueError(f"kind tidak dikenal: {task['kind']}")
+                await workbench.complete_task(task["task_id"], "done", result)
+            except Exception as e:
+                logger.warning("Background task %s gagal: %s", task.get("task_id"), e)
+                await workbench.complete_task(task["task_id"], "failed", None, str(e)[:500])
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("Background worker error: %s", e)
+            await asyncio.sleep(2)
+
+
 async def _route_domain(
     task: str,
     allowed: frozenset[str],
@@ -1041,9 +1206,17 @@ async def lifespan(app: FastAPI):
     await tenant_manager.init_schema()
     await _init_gateway_tables()
     await mcp_registry.ensure_schema()
+    await billing.ensure_schema()
+    await workbench.ensure_schema()
+    worker_task = asyncio.create_task(_background_worker())
     try:
         yield
     finally:
+        worker_task.cancel()
+        try:
+            await worker_task
+        except Exception:
+            pass
         await close_http_clients()
         if db_pool:
             await db_pool.close()
@@ -1372,8 +1545,7 @@ async def _compat_generate(
     """Eksekusi single-shot untuk endpoint [OI]-compatible (chat/responses)."""
     started = time.perf_counter()
     reserved = await tenant_manager.reserve_tokens(actor, max_tokens)
-    model = llm_registry.build(model_spec) if model_spec else fast_model
-    requested = llm_registry.split_spec(model_spec)[1] if model_spec else FAST_CHAIN[0]
+    model, requested, billing_mode, provider = await _resolve_compat_model(actor, model_spec)
     prompt = (system_prompt or "Anda adalah asisten yang ringkas dan akurat.").rstrip() + STATIC_SECURITY_FOOTER
     agent = _make_agent(model, prompt)
     hist = _history_messages(history_turns)
@@ -1399,6 +1571,7 @@ async def _compat_generate(
         model_used=used_model, in_tok=in_tok, out_tok=out_tok,
         reasoning_tok=reasoning_tok, total_tok=tot_tok,
         cost_usd=cost_usd, attempt=attempt, fallback_used=used_fallback,
+        billing_mode=billing_mode, provider=provider,
     )
     await _log_audit(
         actor=actor, session_id=session_id, domain=domain, execution_path="compat",
@@ -1437,7 +1610,7 @@ async def _chat_stream_gen(
     used_model = requested
     try:
         reserved = await tenant_manager.reserve_tokens(actor, max_tokens)
-        model = llm_registry.build(model_spec) if model_spec else fast_model
+        model, requested, billing_mode, provider = await _resolve_compat_model(actor, model_spec)
         prompt = (system_prompt or "Anda adalah asisten yang ringkas dan akurat.").rstrip() + STATIC_SECURITY_FOOTER
         agent = _make_agent(model, prompt)
         hist = _history_messages(history_turns)
@@ -1455,6 +1628,7 @@ async def _chat_stream_gen(
             actor=actor, stage="compat_stream", domain="code", session_id=session_id,
             model_used=used_model, in_tok=in_tok, out_tok=out_tok,
             reasoning_tok=reasoning_tok, total_tok=tot_tok,
+            billing_mode=billing_mode, provider=provider,
         )
         await _log_audit(
             actor=actor, session_id=session_id, domain="code", execution_path="compat_stream",
@@ -1486,7 +1660,7 @@ async def _responses_stream_gen(
     reserved = 0
     try:
         reserved = await tenant_manager.reserve_tokens(actor, max_tokens)
-        model = llm_registry.build(model_spec) if model_spec else fast_model
+        model, requested, billing_mode, provider = await _resolve_compat_model(actor, model_spec)
         prompt = (system_prompt or "Anda adalah asisten yang ringkas dan akurat.").rstrip() + STATIC_SECURITY_FOOTER
         agent = _make_agent(model, prompt)
         hist = _history_messages(history_turns)
@@ -1505,6 +1679,7 @@ async def _responses_stream_gen(
             actor=actor, stage="compat_stream", domain="code", session_id=session_id,
             model_used=used_model, in_tok=in_tok, out_tok=out_tok,
             reasoning_tok=reasoning_tok, total_tok=tot_tok,
+            billing_mode=billing_mode, provider=provider,
         )
         ev = compat.responses_completed_event(cid, used_model, "".join(chunks))
         yield _sse_event(ev["type"], ev)
@@ -1537,6 +1712,7 @@ async def chat_completions(
 ):
     actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
     await tenant_manager.enforce_rate_and_budget(actor)
+    await _enforce_quota(actor)
     if not req.messages:
         raise HTTPException(status_code=400, detail="messages wajib diisi.")
     system_prompt, task, history = compat.build_task([m.model_dump() for m in req.messages])
@@ -1571,6 +1747,7 @@ async def responses_api(
 ):
     actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
     await tenant_manager.enforce_rate_and_budget(actor)
+    await _enforce_quota(actor)
     task = compat.responses_input_to_text(req.input)
     if not task.strip():
         raise HTTPException(status_code=400, detail="input tidak boleh kosong.")
@@ -1912,6 +2089,331 @@ async def _resolve_extra_servers(actor: AuthenticatedActor, server_ids: list[str
 
 
 # ---- Observability, Evaluation & Governance (Phase 9) ----
+
+# ---- Billing & BYOK (Phase 11) ----
+
+def _owner_scope(actor: AuthenticatedActor, user_id: Optional[str]) -> str:
+    target = (user_id or actor.user_id).strip().lower()
+    if target != actor.user_id and actor.role != "admin":
+        raise HTTPException(status_code=403, detail="Hanya admin yang dapat mengakses billing user lain.")
+    return target
+
+
+@app.get("/v1/billing/account")
+async def billing_account(
+    request: Request, user_id: Optional[str] = None, x_api_key: Optional[str] = Header(default=None)
+):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    return await billing.get_account(_owner_scope(actor, user_id), actor.role if not user_id else "viewer")
+
+
+@app.get("/v1/billing/quota")
+async def billing_quota(
+    request: Request, user_id: Optional[str] = None, x_api_key: Optional[str] = Header(default=None)
+):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    target = _owner_scope(actor, user_id)
+    return await billing.check_quota(target, actor.role if not user_id else "viewer")
+
+
+@app.get("/v1/billing/dashboard")
+async def billing_dashboard(
+    request: Request, days: int = 30, user_id: Optional[str] = None,
+    x_api_key: Optional[str] = Header(default=None),
+):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    return await billing.dashboard(_owner_scope(actor, user_id), days)
+
+
+@app.get("/v1/billing/analytics")
+async def billing_analytics(
+    request: Request, days: int = 30, user_id: Optional[str] = None,
+    x_api_key: Optional[str] = Header(default=None),
+):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    return await billing.analytics(_owner_scope(actor, user_id), days)
+
+
+@app.get("/v1/billing/ledger")
+async def billing_ledger(
+    request: Request, limit: int = 50, user_id: Optional[str] = None,
+    x_api_key: Optional[str] = Header(default=None),
+):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    return {"entries": await billing.ledger(_owner_scope(actor, user_id), limit)}
+
+
+@app.post("/v1/billing/topup")
+async def billing_topup(payload: dict = Body(...), x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(x_api_key)
+    _require_admin(actor)
+    owner = str(payload.get("owner_id") or actor.user_id).strip().lower()
+    amount = float(payload.get("amount_usd") or 0)
+    if amount == 0:
+        raise HTTPException(status_code=400, detail="amount_usd tidak boleh 0.")
+    return await billing.topup(owner, amount, str(payload.get("note") or ""))
+
+
+@app.post("/v1/billing/plan")
+async def billing_plan(payload: dict = Body(...), x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(x_api_key)
+    _require_admin(actor)
+    owner = str(payload.get("owner_id") or actor.user_id).strip().lower()
+    plan = str(payload.get("plan") or "").strip()
+    if plan not in PLAN_LIMITS:
+        raise HTTPException(status_code=400, detail=f"plan harus salah satu: {', '.join(PLAN_LIMITS)}")
+    token_quota = payload.get("monthly_token_quota")
+    cost_quota = payload.get("monthly_cost_quota")
+    return await billing.set_plan(
+        owner, plan,
+        int(token_quota) if token_quota is not None else None,
+        float(cost_quota) if cost_quota is not None else None,
+    )
+
+
+@app.get("/v1/byok")
+async def list_byok(request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    return {"keys": await billing.list_byok(actor.user_id)}
+
+
+@app.post("/v1/byok")
+async def add_byok(payload: dict = Body(...), x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(x_api_key)
+    try:
+        entry = await billing.add_byok(
+            actor.user_id,
+            str(payload.get("provider") or ""),
+            str(payload.get("kind") or "openai"),
+            str(payload.get("base_url") or ""),
+            str(payload.get("api_key") or ""),
+            str(payload.get("model_prefix") or ""),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return entry
+
+
+@app.delete("/v1/byok/{key_id}")
+async def delete_byok(key_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    if not await billing.delete_byok(actor.user_id, key_id):
+        raise HTTPException(status_code=404, detail="BYOK key tidak ditemukan.")
+    return {"deleted": key_id}
+
+
+# ---- Workflows & Benchmark Lab (Phase 12) ----
+
+@app.get("/v1/workflows")
+async def list_workflows(request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    return {"workflows": await workbench.list_workflows(actor.user_id)}
+
+
+@app.post("/v1/workflows")
+async def create_workflow(payload: dict = Body(...), x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(x_api_key)
+    definition = payload.get("definition") or {"steps": payload.get("steps") or []}
+    try:
+        return await workbench.create_workflow(actor.user_id, str(payload.get("name") or "Workflow"), definition)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/v1/workflows/{workflow_id}")
+async def get_workflow(workflow_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    wf = await workbench.get_workflow(actor.user_id, workflow_id)
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow tidak ditemukan.")
+    return wf
+
+
+@app.delete("/v1/workflows/{workflow_id}")
+async def delete_workflow(workflow_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    if not await workbench.delete_workflow(actor.user_id, workflow_id):
+        raise HTTPException(status_code=404, detail="Workflow tidak ditemukan.")
+    return {"deleted": workflow_id}
+
+
+@app.post("/v1/workflows/{workflow_id}/run")
+async def run_workflow(
+    workflow_id: str, payload: dict = Body(default={}), x_api_key: Optional[str] = Header(default=None)
+):
+    actor = await tenant_manager.authenticate(x_api_key)
+    wf = await workbench.get_workflow(actor.user_id, workflow_id)
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow tidak ditemukan.")
+    if payload.get("background"):
+        return await workbench.create_task(
+            actor.user_id, "workflow", {"workflow_id": workflow_id, "model": str(payload.get("model") or "fast")}
+        )
+    await tenant_manager.enforce_rate_and_budget(actor)
+    await _enforce_quota(actor)
+    return await _run_workflow(actor, wf, str(payload.get("model") or "fast"))
+
+
+@app.get("/v1/benchmarks")
+async def list_benchmarks(request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    return {"benchmarks": await workbench.list_benchmarks(actor.user_id)}
+
+
+@app.post("/v1/benchmarks")
+async def create_benchmark(payload: dict = Body(...), x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(x_api_key)
+    try:
+        return await workbench.create_benchmark(
+            actor.user_id, str(payload.get("name") or "Benchmark"), list(payload.get("cases") or [])
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/v1/benchmarks/{benchmark_id}")
+async def get_benchmark(benchmark_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    bm = await workbench.get_benchmark(actor.user_id, benchmark_id)
+    if not bm:
+        raise HTTPException(status_code=404, detail="Benchmark tidak ditemukan.")
+    return bm
+
+
+@app.delete("/v1/benchmarks/{benchmark_id}")
+async def delete_benchmark(benchmark_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    if not await workbench.delete_benchmark(actor.user_id, benchmark_id):
+        raise HTTPException(status_code=404, detail="Benchmark tidak ditemukan.")
+    return {"deleted": benchmark_id}
+
+
+@app.post("/v1/benchmarks/{benchmark_id}/run")
+async def run_benchmark(
+    benchmark_id: str, payload: dict = Body(default={}), x_api_key: Optional[str] = Header(default=None)
+):
+    actor = await tenant_manager.authenticate(x_api_key)
+    bm = await workbench.get_benchmark(actor.user_id, benchmark_id)
+    if not bm:
+        raise HTTPException(status_code=404, detail="Benchmark tidak ditemukan.")
+    if payload.get("background"):
+        return await workbench.create_task(actor.user_id, "benchmark", {"benchmark_id": benchmark_id})
+    await tenant_manager.enforce_rate_and_budget(actor)
+    await _enforce_quota(actor)
+    run = await _run_benchmark(actor, bm)
+    saved = await workbench.save_benchmark_run(actor.user_id, benchmark_id, run["results"])
+    return {"summary": saved, "results": run["results"]}
+
+
+@app.get("/v1/benchmarks/{benchmark_id}/runs")
+async def benchmark_runs(
+    benchmark_id: str, request: Request, limit: int = 20, x_api_key: Optional[str] = Header(default=None)
+):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    return {"runs": await workbench.list_benchmark_runs(actor.user_id, benchmark_id, limit)}
+
+
+# ---- Project Indexing, Background Tasks, Workbench UI (Phase 12) ----
+
+@app.post("/v1/project/index")
+async def project_index(payload: dict = Body(...), x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(x_api_key)
+    files = list(payload.get("files") or [])
+    if not files:
+        raise HTTPException(status_code=400, detail="files wajib berisi minimal satu {path, content}.")
+    if payload.get("background"):
+        return await workbench.create_task(actor.user_id, "index", {"files": files})
+    return await _index_files(actor, files)
+
+
+@app.get("/v1/project/stats")
+async def project_stats(request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    return await workbench.index_stats(actor.user_id)
+
+
+@app.get("/v1/project/search")
+async def project_search(
+    request: Request, q: str = "", top_k: int = 8, x_api_key: Optional[str] = Header(default=None)
+):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    if not q.strip():
+        raise HTTPException(status_code=400, detail="q wajib diisi.")
+    try:
+        vecs = await embed_texts(MCP_BASE_URL, MCP_AUTH_TOKEN, [q])
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Embedding gagal: {str(e)[:200]}")
+    if not vecs:
+        raise HTTPException(status_code=502, detail="Embedding kosong dari mcp-hub.")
+    vec = "[" + ",".join(f"{v:.6f}" for v in vecs[0]) + "]"
+    return {"query": q, "results": await workbench.search_index(actor.user_id, vec, top_k)}
+
+
+@app.get("/v1/project/context")
+async def project_context(
+    request: Request, q: str = "", top_k: int = 6, x_api_key: Optional[str] = Header(default=None)
+):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    if not q.strip():
+        raise HTTPException(status_code=400, detail="q wajib diisi.")
+    vecs = await embed_texts(MCP_BASE_URL, MCP_AUTH_TOKEN, [q])
+    if not vecs:
+        raise HTTPException(status_code=502, detail="Embedding kosong dari mcp-hub.")
+    vec = "[" + ",".join(f"{v:.6f}" for v in vecs[0]) + "]"
+    hits = await workbench.search_index(actor.user_id, vec, top_k)
+    block = "\n\n".join(
+        f"[{h['path']}#{h['chunk_index']}]\n{h['content']}" for h in hits
+    )
+    return {
+        "context": block[:6000],
+        "sources": [{"path": h["path"], "chunk_index": h["chunk_index"], "distance": h["distance"]} for h in hits],
+    }
+
+
+@app.delete("/v1/project/index")
+async def project_index_clear(request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    return {"result": await workbench.clear_index(actor.user_id)}
+
+
+@app.get("/v1/tasks")
+async def list_tasks(request: Request, limit: int = 50, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    return {"tasks": await workbench.list_tasks(actor.user_id, limit)}
+
+
+@app.post("/v1/tasks")
+async def create_task(payload: dict = Body(...), x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(x_api_key)
+    try:
+        return await workbench.create_task(
+            actor.user_id, str(payload.get("kind") or ""), dict(payload.get("payload") or {})
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/v1/tasks/{task_id}")
+async def get_task(task_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    task = await workbench.get_task(actor.user_id, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task tidak ditemukan.")
+    return task
+
+
+@app.post("/v1/tasks/{task_id}/cancel")
+async def cancel_task(task_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    if not await workbench.cancel_task(actor.user_id, task_id):
+        raise HTTPException(status_code=404, detail="Task tidak ditemukan atau sudah selesai.")
+    return {"task_id": task_id, "state": "cancelled"}
+
+
+@app.get("/workbench")
+async def workbench_page():
+    return PlainTextResponse(render_workbench_html(), media_type="text/html")
+
 
 @app.get("/v1/metrics")
 async def metrics(request: Request, x_api_key: Optional[str] = Header(default=None)):
@@ -2320,6 +2822,7 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
     started = time.perf_counter()
     actor = await tenant_manager.authenticate(x_api_key)
     await tenant_manager.enforce_rate_and_budget(actor)
+    await _enforce_quota(actor)
     if req.use_tools and not actor.policy.can_use_live_mcp:
         raise HTTPException(status_code=403, detail=f"RBAC ditolak: role '{actor.role}' tidak diizinkan mengaktifkan Live MCP.")
     if not await _approval_ok(actor, req.approval_id, req.mode):

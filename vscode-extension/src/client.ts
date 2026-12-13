@@ -111,4 +111,55 @@ export class GatewayClient {
       }
     }
   }
+
+  async health(): Promise<{ status?: string; version?: string }> {
+    const res = await this.fetchFn(`${this.baseUrl}/health`, { headers: this.headers() });
+    if (!res.ok) {
+      throw new GatewayError(await safeText(res), res.status);
+    }
+    return (await res.json()) as { status?: string; version?: string };
+  }
+
+  async indexFiles(
+    files: Array<{ path: string; content: string }>,
+    background = false
+  ): Promise<{ files_indexed: number; chunks: number; task_id?: string }> {
+    const res = await this.fetchFn(`${this.baseUrl}/v1/project/index`, {
+      method: "POST",
+      headers: this.headers(),
+      body: JSON.stringify({ files, background }),
+    });
+    if (!res.ok) {
+      throw new GatewayError(await safeText(res), res.status);
+    }
+    return (await res.json()) as { files_indexed: number; chunks: number; task_id?: string };
+  }
+
+  async searchProject(
+    query: string,
+    topK = 8
+  ): Promise<Array<{ path: string; chunk_index: number; content: string; distance: number }>> {
+    const q = encodeURIComponent(query);
+    const res = await this.fetchFn(`${this.baseUrl}/v1/project/search?q=${q}&top_k=${topK}`, {
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new GatewayError(await safeText(res), res.status);
+    }
+    const data = (await res.json()) as {
+      results?: Array<{ path: string; chunk_index: number; content: string; distance: number }>;
+    };
+    return data.results ?? [];
+  }
+
+  async projectContext(query: string, topK = 6): Promise<{ context: string; sources: Array<{ path: string }> }> {
+    const q = encodeURIComponent(query);
+    const res = await this.fetchFn(`${this.baseUrl}/v1/project/context?q=${q}&top_k=${topK}`, {
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new GatewayError(await safeText(res), res.status);
+    }
+    return (await res.json()) as { context: string; sources: Array<{ path: string }> };
+  }
 }

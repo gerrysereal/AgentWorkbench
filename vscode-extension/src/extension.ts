@@ -7,6 +7,9 @@ import { EditorService } from "./editor";
 import { CommandExecutor } from "./exec";
 import { TestRunner } from "./testRunner";
 import { WorkspaceService } from "./workspace";
+import { isCompatibleVersion } from "./pure";
+
+const MIN_GATEWAY_VERSION = "2.18.0";
 
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel("AgentWorkbench");
@@ -65,10 +68,23 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     try {
-      const models = await new GatewayClient(config.baseUrl, key.trim()).listModels();
+      const client = new GatewayClient(config.baseUrl, key.trim());
+      const models = await client.listModels();
+      let warning = "";
+      try {
+        const health = await client.health();
+        if (health.version && !isCompatibleVersion(health.version, MIN_GATEWAY_VERSION)) {
+          warning = `Gateway ${health.version} lebih lama dari minimum ${MIN_GATEWAY_VERSION}; beberapa fitur mungkin tidak tersedia.`;
+        }
+      } catch {
+        warning = "Gateway tidak menyediakan /health; kompatibilitas versi tidak dapat diverifikasi.";
+      }
       await config.setApiKey(key.trim());
       await provider.refreshState();
       void vscode.window.showInformationMessage(`AgentWorkbench: login berhasil (${models.length} model).`);
+      if (warning) {
+        void vscode.window.showWarningMessage(`AgentWorkbench: ${warning}`);
+      }
     } catch (err) {
       void vscode.window.showErrorMessage(`Login gagal: ${(err as Error).message}`);
     }
@@ -198,6 +214,135 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const runTests = vscode.commands.registerCommand("agentworkbench.runTests", () => testRunner.run());
 
+  const indexWorkspace = vscode.commands.registerCommand("agentworkbench.indexWorkspace", async () => {
+    const key = await config.getApiKey();
+    if (!key) {
+      const pick = await vscode.window.showWarningMessage("Belum login.", "Login");
+      if (pick) {
+        await vscode.commands.executeCommand("agentworkbench.login");
+      }
+      return;
+    }
+    const client = new GatewayClient(config.baseUrl, key);
+    const files = await workspaceService.listFiles(150);
+    const payload: Array<{ path: string; content: string }> = [];
+    await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: "AgentWorkbench: indexing workspace",
+        cancellable: true,
+      },
+      async (progress, token) => {
+        for (let i = 0; i < files.length; i++) {
+          if (token.isCancellationRequested) {
+            break;
+          }
+          const uri = files[i];
+          try {
+            const stat = await vscode.workspace.fs.stat(uri);
+            if (stat.size > 200_000) {
+              continue;
+            }
+            const content = await workspaceService.readFile(uri, 6000);
+            if (!content.trim()) {
+              continue;
+            }
+            payload.push({ path: vscode.workspace.asRelativePath(uri), content });
+          } catch (err) {
+            output.appendLine(`[index] skip ${uri.fsPath}: ${(err as Error).message}`);
+          }
+          progress.report({ increment: 100 / Math.max(1, files.length), message: `${i + 1}/${files.length}` });
+        }
+      }
+    );
+    if (!payload.length) {
+      void vscode.window.showWarningMessage("AgentWorkbench: tidak ada file yang bisa diindeks.");
+      return;
+    }
+    try {
+      const res = await client.indexFiles(payload);
+      void vscode.window.showInformationMessage(
+        `AgentWorkbench: index selesai (${res.files_indexed} file, ${res.chunks} chunk).`
+      );
+    } catch (err) {
+      void vscode.window.showErrorMessage(`Index gagal: ${(err as Error).message}`);
+    }
+  });
+
+  const searchProject = vscode.commands.registerCommand("agentworkbench.searchProject", async () => {
+    const key = await config.getApiKey();
+    if (!key) {
+      const pick = await vscode.window.showWarningMessage("Belum login.", "Login");
+      if (pick) {
+        await vscode.commands.executeCommand("agentworkbench.login");
+      }
+      return;
+    }
+    const query = await vscode.window.showInputBox({
+      title: "AgentWorkbench: Semantic Project Search",
+      prompt: "Deskripsikan kode/fungsi yang dicari (mis. 'fungsi approval command')",
+    });
+    if (!query) {
+      return;
+    }
+    try {
+      const hits = await new GatewayClient(config.baseUrl, key).searchProject(query.trim(), 8);
+      if (!hits.length) {
+        void vscode.window.showInformationMessage("Tidak ada hasil. Jalankan 'Index Workspace' terlebih dahulu.");
+        return;
+      }
+      const picked = await vscode.window.showQuickPick(
+        hits.map((hit) => ({
+          label: `${hit.path}#${hit.chunk_index}`,
+          description: `distance ${hit.distance.toFixed(3)}`,
+          detail: hit.content.slice(0, 180),
+          hit,
+        })),
+        { title: "Hasil pencarian semantik" }
+      );
+      if (!picked) {
+        return;
+      }
+      const root = workspaceService.root();
+      if (!root) {
+        return;
+      }
+      const doc = await vscode.workspace.openTextDocument(
+        vscode.Uri.joinPath(vscode.Uri.file(root), picked.hit.path)
+      );
+      await vscode.window.showTextDocument(doc, { preview: true });
+    } catch (err) {
+      void vscode.window.showErrorMessage(`Pencarian gagal: ${(err as Error).message}`);
+    }
+  });
+
+  const projectContext = vscode.commands.registerCommand("agentworkbench.projectContext", async () => {
+    const key = await config.getApiKey();
+    if (!key) {
+      const pick = await vscode.window.showWarningMessage("Belum login.", "Login");
+      if (pick) {
+        await vscode.commands.executeCommand("agentworkbench.login");
+      }
+      return;
+    }
+    const query = await vscode.window.showInputBox({
+      title: "AgentWorkbench: Project Context",
+      prompt: "Topik/pertanyaan untuk mengambil konteks proyek (disalin ke clipboard)",
+    });
+    if (!query) {
+      return;
+    }
+    try {
+      const res = await new GatewayClient(config.baseUrl, key).projectContext(query.trim(), 6);
+      await vscode.env.clipboard.writeText(res.context);
+      void vscode.window.showInformationMessage(
+        `Konteks disalin (${res.sources.length} sumber, ${res.context.length} karakter).`
+      );
+    } catch (err) {
+      void vscode.window.showErrorMessage(`Context gagal: ${(err as Error).message}`);
+    }
+  });
+
   const applyResponse = vscode.commands.registerCommand("agentworkbench.applyResponse", async () => {
     const text = provider.getLastAssistant();
     if (!text.trim()) {
@@ -218,6 +363,9 @@ export function activate(context: vscode.ExtensionContext): void {
     diagnostics,
     runCommand,
     runTests,
+    indexWorkspace,
+    searchProject,
+    projectContext,
     applyResponse,
     vscode.commands.registerCommand("agentworkbench.refreshUsage", () => provider.pushUsage()),
     vscode.commands.registerCommand("agentworkbench.newChat", () => provider.newChat())

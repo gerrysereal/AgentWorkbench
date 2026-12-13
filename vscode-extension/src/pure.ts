@@ -152,3 +152,27 @@ export function buildContextBlock(info: WorkspaceInfo): string {
   }
   return joined.slice(0, Math.max(0, maxChars - 30)) + "\n[...context dipangkas...]\n</workspace_context>";
 }
+
+export function parseSemver(version: string): [number, number, number] {
+  const match = (version || "").trim().replace(/^v/, "").match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!match) {
+    return [0, 0, 0];
+  }
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+export function compareVersions(a: string, b: string): number {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) {
+      return pa[i] < pb[i] ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/** Kompatibilitas mengikuti kebijakan: gateway >= versi minimum yang didukung extension. */
+export function isCompatibleVersion(version: string, minimum: string): boolean {
+  return compareVersions(version, minimum) >= 0;
+}

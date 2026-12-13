@@ -366,11 +366,13 @@ INCLUDE_WORKSPACE=1 ./scripts/backup.sh # + workspace tar.gz
 8. **MCP Hybrid Integration** — registry, remote/local connectors, lifecycle, discovery, permissions, credentials, tool observability.
 9. **Observability, Evaluation & Governance** — metrics, overview, audit export/prune, policies, golden-set eval.
 10. **Production Hardening & Deployment** — CI, healthcheck, backup/restore, release script, version alignment 2.16.0.
+11. **Billing & Marketplace Release** — billing plan/kuota/ledger, dashboard biaya, BYOK terenkripsi, hybrid usage, VSIX privat + publikasi marketplace, kebijakan kompatibilitas.
+12. **Advanced Workbench** — workflow DAG builder + UI, benchmark lab, project indexing semantik, context retrieval, background tasks, cost analytics lanjutan.
 
 ## 16. Testing
 
 ```bash
-# gateway (68 test)
+# gateway (92 test)
 cd gateway && python -m unittest discover -s tests -p "test_*.py" -v
 
 # mcp-hub (19 test)
@@ -383,7 +385,7 @@ cd ../vscode-extension && npm run typecheck && npm run compile
 cd ../gateway && python eval.py
 ```
 
-Cakupan: auth vault/SSRF/exec policy, budget atomic, router/kompresi/cache eligibility, planner/quality, MCP registry/secrets/permission, compat payloads, observability, extension pure logic (command safety, test detection, context builder).
+Cakupan: auth vault/SSRF/exec policy, budget atomic, router/kompresi/cache eligibility, planner/quality, MCP registry/secrets/permission, compat payloads, observability, billing (quota/plan/BYOK match), workbench (topo sort/scoring/chunking), extension pure logic (command safety, test detection, context builder, versi).
 
 ## 17. Checklist Pemeliharaan
 
@@ -395,6 +397,55 @@ Cakupan: auth vault/SSRF/exec policy, budget atomic, router/kompresi/cache eligi
 - [ ] Jalankan `eval.py` setelah mengganti model/chain.
 - [ ] `npm run typecheck` ekstensi sebelum rilis VSIX.
 - [ ] Review `GET /v1/admin/policies` saat mengubah RBAC/limit.
+
+## 18. Billing & Marketplace
+
+**Plan default**: admin `unlimited`, role lain `free`. Plan tersedia: `free`, `pro`, `team`, `unlimited` (kuota `0` = tak terbatas). Kuota dihitung dari `llm_usage_events` bulan berjalan dengan `billing_mode='platform'`; BYOK tidak membebani kuota.
+
+Alur admin:
+```bash
+curl -X POST :8000/v1/billing/plan -H "x-api-key: $KEY" -H 'content-type: application/json' \
+  -d '{"owner_id":"user1","plan":"pro"}'
+curl -X POST :8000/v1/billing/topup -H "x-api-key: $KEY" -H 'content-type: application/json' \
+  -d '{"owner_id":"user1","amount_usd":25,"note":"kredit Q1"}'
+curl ':8000/v1/billing/dashboard?days=30' -H "x-api-key: $KEY"
+```
+BYOK:
+```bash
+curl -X POST :8000/v1/byok -H "x-api-key: $KEY" -H 'content-type: application/json' \
+  -d '{"provider":"openai","kind":"openai","api_key":"sk-...","model_prefix":"gpt-"}'
+```
+Key dienkripsi dengan kunci Fernet yang sama seperti kredensial MCP; rotasi `MCP_CREDENTIALS_KEY` memerlukan input ulang BYOK.
+
+Rilis:
+```bash
+./scripts/package-vsix.sh        # artifacts/*.vsix + .sha256
+VSCE_PAT=... ./scripts/publish-marketplace.sh
+```
+Lihat `vscode-extension/MARKETPLACE.md` untuk checklist dan kebijakan kompatibilitas.
+
+## 19. Advanced Workbench
+
+**Workflow** adalah DAG step: `{id, prompt, depends_on[], domain, max_tokens}`. Validasi menolak id duplikat, dependency hilang, dan siklus. Eksekusi berurutan (topologis) memakai model `fast` secara default; hasil step sebelumnya disuntikkan (maks 3000 karakter) ke step berikutnya.
+
+```bash
+curl -X POST :8000/v1/workflows -H "x-api-key: $KEY" -H 'content-type: application/json' -d '{
+  "name":"Coding Pipeline",
+  "steps":[
+    {"id":"planner","prompt":"Rencanakan fitur X"},
+    {"id":"coder","depends_on":["planner"],"prompt":"Implementasikan rencana"},
+    {"id":"reviewer","depends_on":["coder"],"prompt":"Review keamanan & bug"}
+  ]}'
+curl -X POST :8000/v1/workflows/<id>/run -H "x-api-key: $KEY" -H 'content-type: application/json' -d '{"model":"fast"}'
+```
+
+**Benchmark Lab**: `POST /v1/benchmarks` dengan `cases:[{prompt, expect:[...], model?, name?}]`, lalu `POST /v1/benchmarks/{id}/run`. Skor = rasio kasus yang memuat semua `expect` (case-insensitive).
+
+**Project index**: kirim `{files:[{path,content}]}` ke `POST /v1/project/index` (maks 200 file, 20 chunk/file; embedding via mcp-hub). Cari dengan `GET /v1/project/search?q=...` atau ambil blok prompt dengan `GET /v1/project/context?q=...`. Tabel `project_index` memakai pgvector; belum ada ANN index (cocok untuk repo kecil/menengah).
+
+**Background tasks**: `POST /v1/tasks {"kind":"workflow|benchmark|index","payload":{...}}`. Worker in-process (start saat lifespan) mengklaim task `queued` dengan `FOR UPDATE SKIP LOCKED`. Task yang berstatus `running` saat proses restart perlu dijalankan ulang (belum ada recovery otomatis).
+
+**UI**: buka `http://127.0.0.1:8000/workbench`, isi API key, lalu gunakan panel workflow/benchmark/billing/tasks.
 
 ---
 
