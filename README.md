@@ -231,6 +231,19 @@ Lakukan authenticated security audit pada https://<DOMAIN_TARGET>/ dengan fokus:
 
 4. Tindak lanjuti daftar *Coverage Gap* (endpoint mutasi, rate limiting, session revocation) menggunakan pengujian manual terisolasi di luar guard read-only.
 
+## VS Code Extension
+
+Ekstensi native ada di `vscode-extension/` (TypeScript + WebviewView). Fitur MVP: sidebar chat, streaming SSE, model selector, autentikasi API key via SecretStorage, usage display, dan fondasi packaging VSIX/Marketplace.
+
+```bash
+cd vscode-extension
+npm install
+npm run typecheck && npm run compile
+npx vsce package        # -> agentworkbench-vscode-0.1.0.vsix
+```
+
+Ekstensi memakai endpoint gateway: `GET /v1/models`, `POST /v1/chat/completions` (SSE), dan `GET /v1/usage`. Login diverifikasi terhadap `/v1/models` sebelum API key disimpan.
+
 ## Riwayat Pengembangan (Changelog)
 
 ### v2.13 — VS Code API Foundation

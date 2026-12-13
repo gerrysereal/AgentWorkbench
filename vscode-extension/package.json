@@ -1,0 +1,114 @@
+{
+  "name": "agentworkbench-vscode",
+  "displayName": "AgentWorkbench",
+  "description": "Chat dengan agent multi-domain AgentWorkbench di dalam VS Code: streaming, pemilihan model, dan usage.",
+  "version": "0.1.0",
+  "publisher": "agentworkbench",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "AI",
+    "Chat",
+    "Other"
+  ],
+  "keywords": [
+    "ai",
+    "chat",
+    "agent",
+    "llm",
+    "openai"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gerrysereal/AgentWorkbench.git"
+  },
+  "bugs": {
+    "url": "https://github.com/gerrysereal/AgentWorkbench/issues"
+  },
+  "homepage": "https://github.com/gerrysereal/AgentWorkbench",
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onView:agentworkbench.chat",
+    "onCommand:agentworkbench.login"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agentworkbench",
+          "title": "AgentWorkbench",
+          "icon": "media/agent.svg"
+        }
+      ]
+    },
+    "views": {
+      "agentworkbench": [
+        {
+          "id": "agentworkbench.chat",
+          "name": "Chat",
+          "type": "webview",
+          "icon": "media/agent.svg",
+          "contextualTitle": "AgentWorkbench"
+        }
+      ]
+    },
+    "commands": [
+      { "command": "agentworkbench.login", "title": "AgentWorkbench: Login (API Key)" },
+      { "command": "agentworkbench.logout", "title": "AgentWorkbench: Logout" },
+      { "command": "agentworkbench.selectModel", "title": "AgentWorkbench: Select Model" },
+      { "command": "agentworkbench.refreshUsage", "title": "AgentWorkbench: Refresh Usage" },
+      { "command": "agentworkbench.setBaseUrl", "title": "AgentWorkbench: Set Gateway URL" },
+      { "command": "agentworkbench.newChat", "title": "AgentWorkbench: New Chat" }
+    ],
+    "configuration": {
+      "title": "AgentWorkbench",
+      "properties": {
+        "agentworkbench.baseUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8000",
+          "description": "Base URL gateway AgentWorkbench."
+        },
+        "agentworkbench.defaultModel": {
+          "type": "string",
+          "default": "fast",
+          "description": "Model default (id dari /v1/models atau alias fast/worker/code/router)."
+        },
+        "agentworkbench.maxTokens": {
+          "type": "number",
+          "default": 1024,
+          "minimum": 1,
+          "maximum": 32000,
+          "description": "Token maksimum per balasan."
+        },
+        "agentworkbench.stream": {
+          "type": "boolean",
+          "default": true,
+          "description": "Gunakan streaming SSE."
+        },
+        "agentworkbench.usageWindowHours": {
+          "type": "number",
+          "default": 24,
+          "minimum": 1,
+          "maximum": 720,
+          "description": "Jendela waktu untuk tampilan usage."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "typecheck": "tsc --noEmit",
+    "package": "vsce package",
+    "vscode:prepublish": "npm run typecheck && npm run compile"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.30",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^2.24.0",
+    "esbuild": "^0.21.5",
+    "typescript": "^5.4.5"
+  }
+}

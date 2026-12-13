@@ -29,6 +29,12 @@ npm-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
+# === VS Code Extension ===
+vscode-extension/node_modules/
+vscode-extension/dist/
+vscode-extension/*.vsix
+*.vsix
+
 # === Runtime Workspace, Data & Backups ===
 workspace/*
 !workspace/.gitkeep
