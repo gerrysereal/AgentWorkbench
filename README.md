@@ -2,6 +2,8 @@
 
 Platform orkestrasi AI multi-domain untuk rekayasa perangkat lunak, DevSecOps, dan audit keamanan aplikasi web terautentikasi (*Authorized Web QA Security Auditing*). Dirancang dengan arsitektur isolasi kredensial *zero-leak*, eksekusi tool berbasis Model Context Protocol (MCP), **multi-provider LLM routing** dengan *fallback* otomatis, serta aturan kalibrasi pelaporan berbasis bukti aktual.
 
+> **Handbook lengkap (awal–akhir): [`docs/HANDBOOK.md`](docs/HANDBOOK.md)**
+
 ---
 
 ## Arsitektur Sistem
