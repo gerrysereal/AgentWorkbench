@@ -231,6 +231,17 @@ Lakukan authenticated security audit pada https://<DOMAIN_TARGET>/ dengan fokus:
 
 4. Tindak lanjuti daftar *Coverage Gap* (endpoint mutasi, rate limiting, session revocation) menggunakan pengujian manual terisolasi di luar guard read-only.
 
+## MCP Hybrid Integration
+
+Selain mount builtin di `mcp-hub`, gateway menyediakan **MCP registry** untuk server eksternal:
+
+- **Remote (StreamableHTTP)** dan **local (stdio)** MCP server, dikelola admin via `/v1/mcp/servers`.
+- **Lifecycle**: enable/disable, status terakhir, test koneksi, discovery tool (`/v1/mcp/servers/{id}/tools`, `/v1/mcp/tools`).
+- **Permission**: `allowed_roles` + `allowed_tools` per server; role non-admin hanya melihat server yang diizinkan.
+- **Credentials** dienkripsi at-rest (`MCP_CREDENTIALS_KEY`); tidak pernah dikembalikan lewat API.
+- **Observability**: `GET /v1/mcp/events` (discovery + `tools/call` dari mcp-hub).
+- Attach server eksternal ke run via `mcp_servers: ["server_id", ...]` pada `POST /v1/agent/run|stream`.
+
 ## VS Code Extension
 
 Ekstensi native ada di `vscode-extension/` (TypeScript + WebviewView). Fitur MVP: sidebar chat, streaming SSE, model selector, autentikasi API key via SecretStorage, usage display, dan fondasi packaging VSIX/Marketplace. Sejak 0.2.0 ekstensi juga menyediakan **Local Coding Execution**: workspace context, file reader/code search, diagnostics, diff-reviewed file editing, terminal executor ber-allowlist tanpa shell, test runner, dan approval manager.
@@ -245,6 +256,17 @@ npx vsce package        # -> agentworkbench-vscode-0.1.0.vsix
 Ekstensi memakai endpoint gateway: `GET /v1/models`, `POST /v1/chat/completions` (SSE), dan `GET /v1/usage`. Login diverifikasi terhadap `/v1/models` sebelum API key disimpan.
 
 ## Riwayat Pengembangan (Changelog)
+
+### v2.14 — MCP Hybrid Integration
+
+- **MCP registry**: tabel `mcp_servers` (builtin + remote `http` + local `stdio`), 8 server builtin di-seed otomatis dari mount mcp-hub.
+- **Remote MCP connector**: StreamableHTTP ke server MCP eksternal; **local MCP client**: stdio (`command` + `args` + `env`) via pydantic-ai.
+- **Server lifecycle**: `enable`/`disable` + status `last_status`/`last_checked_at`; server builtin tidak dapat diubah/dihapus via API.
+- **Tool discovery**: `list_tools` per server & agregat, difilter oleh `allowed_tools` dan role.
+- **Permission management**: `allowed_roles` per server + `allowed_tools`; manajemen registry admin-only; role lain hanya melihat server yang diizinkan.
+- **Credential management**: header/env dienkripsi Fernet (`MCP_CREDENTIALS_KEY`, fallback `VAULT_ENCRYPTION_KEY`); respons hanya mengembalikan nama header/env, bukan nilainya.
+- **Tool observability**: tabel `mcp_tool_events` — event discovery dari gateway dan pemanggilan `tools/call` dari mcp-hub (actor, server, tool, status, durasi).
+- Endpoint: `GET/POST /v1/mcp/servers`, `DELETE /v1/mcp/servers/{id}`, `POST .../{id}/enable|disable|test`, `GET .../{id}/tools`, `GET /v1/mcp/tools`, `GET /v1/mcp/events`; `AgentRunRequest.mcp_servers` untuk melampirkan server eksternal ke run.
 
 ### v2.13 — VS Code API Foundation
 

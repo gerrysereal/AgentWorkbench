@@ -42,6 +42,7 @@ from optimization import (
     load_pricing,
     prune_history,
 )
+from mcp_registry import MCPRegistry, role_allowed
 from runtime import (
     Step,
     assess_output_quality,
@@ -164,6 +165,7 @@ db_pool: Optional[asyncpg.Pool] = None
 redis_client: Optional[aioredis.Redis] = None
 skills_cache: dict[str, dict[str, Any]] = {}
 tenant_manager = TenantManager(GATEWAY_API_KEY)
+mcp_registry = MCPRegistry(lambda: db_pool, MCP_BASE_URL, MCP_AUTH_TOKEN)
 
 
 def _load_skills() -> dict[str, dict[str, Any]]:
@@ -279,13 +281,23 @@ def _resolved_model_name(result: Any, fallback: str) -> str:
     return fallback
 
 
-def _make_agent(model: Any, prompt: str, mcp_server: Optional[MCPServerStreamableHTTP] = None) -> Agent:
+def _make_agent(
+    model: Any,
+    prompt: str,
+    mcp_server: Optional[MCPServerStreamableHTTP] = None,
+    extra_servers: Optional[list[Any]] = None,
+) -> Agent:
     kwargs: dict[str, Any] = {"instructions": prompt} if _SUPPORTS_INSTRUCTIONS else {"system_prompt": prompt}
+    servers: list[Any] = []
     if mcp_server is not None:
+        servers.append(mcp_server)
+    if extra_servers:
+        servers.extend(extra_servers)
+    if servers:
         if _SUPPORTS_TOOLSETS:
-            kwargs["toolsets"] = [mcp_server]
+            kwargs["toolsets"] = servers
         else:
-            kwargs["mcp_servers"] = [mcp_server]
+            kwargs["mcp_servers"] = servers
     return Agent(model, **kwargs)
 
 
@@ -888,6 +900,7 @@ async def _execute_plan_steps(
     steps: list[Step],
     run_id: Optional[str] = None,
     on_step=None,
+    extra_servers: Optional[list[Any]] = None,
 ) -> dict:
     """Eksekusi multi-langkah terbatas: retry 1x, self-check kualitas, agregasi usage."""
     await _update_run_state(run_id, "executing")
@@ -907,7 +920,7 @@ async def _execute_plan_steps(
             f"<plan_step index=\"{step.index + 1}\" total=\"{len(steps)}\">\n{step.prompt}\n</plan_step>\n"
             "Kerjakan langkah ini saja secara ringkas dan padat."
         )
-        agent = _make_agent(model, system_prompt, mcp)
+        agent = _make_agent(model, system_prompt, mcp, extra_servers)
         result = None
         for attempt in (1, 2):
             try:
@@ -940,7 +953,7 @@ async def _execute_plan_steps(
                     "Perbaiki dan jawab ulang langkah ini secara lengkap."
                 )
                 try:
-                    retry_agent = _make_agent(model, system_prompt, mcp)
+                    retry_agent = _make_agent(model, system_prompt, mcp, extra_servers)
                     if mcp:
                         async with retry_agent:
                             r2 = await asyncio.wait_for(
@@ -1024,6 +1037,7 @@ async def lifespan(app: FastAPI):
     tenant_manager.bind(db_pool, redis_client)
     await tenant_manager.init_schema()
     await _init_gateway_tables()
+    await mcp_registry.ensure_schema()
     try:
         yield
     finally:
@@ -1143,6 +1157,7 @@ class AgentRunRequest(BaseModel):
     login_url: str = Field(default="", max_length=500)
     login_payload: str = Field(default="", max_length=2000)
     approval_id: str = Field(default="", max_length=80)
+    mcp_servers: list[str] = Field(default_factory=list)
 
 
 class ChatMessage(BaseModel):
@@ -1172,6 +1187,19 @@ class ApprovalCreateRequest(BaseModel):
     mode: str = "offensive"
     target: str = Field(default="", max_length=500)
     reason: str = Field(default="", max_length=500)
+
+
+class MCPServerUpsert(BaseModel):
+    server_id: Optional[str] = None
+    name: str = Field(..., min_length=1, max_length=120)
+    transport: str = "http"
+    endpoint: str = Field(..., min_length=1, max_length=800)
+    args: list[str] = Field(default_factory=list)
+    headers: Optional[dict[str, str]] = None
+    env: Optional[dict[str, str]] = None
+    allowed_roles: list[str] = Field(default_factory=list)
+    allowed_tools: list[str] = Field(default_factory=list)
+    enabled: bool = True
 
 
 @app.get("/health")
@@ -1746,6 +1774,140 @@ async def usage_api(request: Request, hours: int = 24, user_id: Optional[str] = 
     }
 
 
+# ---- MCP Hybrid Integration (Phase 8) ----
+
+def _require_admin(actor: AuthenticatedActor) -> None:
+    if actor.role != "admin":
+        raise HTTPException(status_code=403, detail="Hanya admin yang dapat mengelola MCP registry.")
+
+
+@app.get("/v1/mcp/servers")
+async def mcp_list_servers(request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    return {"servers": await mcp_registry.list_servers(actor.role)}
+
+
+@app.post("/v1/mcp/servers")
+async def mcp_upsert_server(req: MCPServerUpsert, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    _require_admin(actor)
+    try:
+        server = await mcp_registry.upsert_server(
+            server_id=req.server_id,
+            name=req.name,
+            transport=req.transport,
+            endpoint=req.endpoint,
+            args=req.args,
+            headers=req.headers,
+            env=req.env,
+            allowed_roles=req.allowed_roles,
+            allowed_tools=req.allowed_tools,
+            enabled=req.enabled,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return server
+
+
+@app.delete("/v1/mcp/servers/{server_id}")
+async def mcp_delete_server(server_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    _require_admin(actor)
+    try:
+        deleted = await mcp_registry.delete_server(server_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Server tidak ditemukan.")
+    return {"deleted": True, "server_id": server_id}
+
+
+@app.post("/v1/mcp/servers/{server_id}/enable")
+async def mcp_enable_server(server_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    _require_admin(actor)
+    server = await mcp_registry.set_enabled(server_id, True)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server tidak ditemukan.")
+    return server
+
+
+@app.post("/v1/mcp/servers/{server_id}/disable")
+async def mcp_disable_server(server_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    _require_admin(actor)
+    server = await mcp_registry.set_enabled(server_id, False)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server tidak ditemukan.")
+    return server
+
+
+@app.post("/v1/mcp/servers/{server_id}/test")
+async def mcp_test_server(server_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    server = await mcp_registry.get_server(server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server tidak ditemukan.")
+    if not role_allowed(server, actor.role):
+        raise HTTPException(status_code=403, detail="Role tidak diizinkan memakai server ini.")
+    return await mcp_registry.discover(server, role=actor.role, actor_id=actor.user_id)
+
+
+@app.get("/v1/mcp/servers/{server_id}/tools")
+async def mcp_server_tools(server_id: str, request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    server = await mcp_registry.get_server(server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server tidak ditemukan.")
+    if not role_allowed(server, actor.role):
+        raise HTTPException(status_code=403, detail="Role tidak diizinkan memakai server ini.")
+    result = await mcp_registry.discover(server, role=actor.role, actor_id=actor.user_id)
+    return {
+        "server_id": result["server_id"],
+        "server_name": result["server_name"],
+        "status": result["status"],
+        "duration_ms": result["duration_ms"],
+        "error": result["error"],
+        "tools": result["tools"],
+    }
+
+
+@app.get("/v1/mcp/tools")
+async def mcp_all_tools(request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    tools = await mcp_registry.discover_all(role=actor.role, actor_id=actor.user_id)
+    return {"count": len(tools), "tools": tools}
+
+
+@app.get("/v1/mcp/events")
+async def mcp_events(
+    request: Request,
+    limit: int = 50,
+    server_id: Optional[str] = None,
+    x_api_key: Optional[str] = Header(default=None),
+):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    events = await mcp_registry.recent_events(
+        actor_id=actor.user_id, role=actor.role, limit=limit, server_id=server_id
+    )
+    return {"events": events}
+
+
+async def _resolve_extra_servers(actor: AuthenticatedActor, server_ids: list[str]) -> list[Any]:
+    """Validasi permission server lalu bangun client MCP (http/stdio) untuk run."""
+    requested = list(server_ids or [])
+    for sid in requested:
+        server = await mcp_registry.get_server(sid)
+        if not server:
+            raise HTTPException(status_code=404, detail=f"MCP server '{sid}' tidak ditemukan.")
+        if not server.get("enabled") or not role_allowed(server, actor.role):
+            raise HTTPException(
+                status_code=403,
+                detail=f"MCP server '{sid}' tidak tersedia untuk role '{actor.role}'.",
+            )
+    return await mcp_registry.build_clients(requested, actor.role, actor.user_id)
+
+
 @app.get("/v1/sessions")
 async def list_sessions(x_api_key: Optional[str] = Header(default=None)):
     actor = await tenant_manager.authenticate(x_api_key)
@@ -1975,6 +2137,8 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
             detail="Mode offensive memerlukan approval_id berstatus approved (POST /v1/approvals lalu /approve).",
         )
 
+    extra_servers = await _resolve_extra_servers(actor, req.mcp_servers)
+
     domain = req.domain or await _route_domain(
         req.task, actor.policy.allowed_domains, actor=actor, session_id=req.session_id
     )
@@ -2052,7 +2216,7 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
         extra.append(memory_block)
 
     user_prompt = _build_user_prompt(req, extra)
-    agent = _make_agent(model, system_prompt, mcp)
+    agent = _make_agent(model, system_prompt, mcp, extra_servers)
 
     try:
         if len(steps) > 1:
@@ -2060,7 +2224,7 @@ async def run_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(defa
             plan_res = await _execute_plan_steps(
                 actor=actor, req=req, domain=domain, system_prompt=system_prompt,
                 mcp=mcp, limits=limits, settings=settings, model=model, model_name=model_name,
-                steps=steps, run_id=run_id,
+                steps=steps, run_id=run_id, extra_servers=extra_servers,
             )
             output_text = plan_res["final_text"]
             model_name = plan_res["model_name"]
@@ -2206,6 +2370,8 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
             detail="Mode offensive memerlukan approval_id berstatus approved (POST /v1/approvals lalu /approve).",
         )
 
+    extra_servers = await _resolve_extra_servers(actor, req.mcp_servers)
+
     def _sse(event: str, data: dict) -> str:
         return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -2315,7 +2481,7 @@ async def stream_agent(req: AgentRunRequest, x_api_key: Optional[str] = Header(d
                 extra.append(memory_block)
 
             user_prompt = _build_user_prompt(req, extra)
-            agent = _make_agent(model, system_prompt, mcp)
+            agent = _make_agent(model, system_prompt, mcp, extra_servers)
 
             full_chunks: list[str] = []
             if mcp:

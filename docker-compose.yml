@@ -80,6 +80,7 @@ services:
       WORKER_MODELS: ${WORKER_MODELS}
       ROUTER_MODELS: ${ROUTER_MODELS}
       LLM_PROVIDERS: ${LLM_PROVIDERS:-}
+      MCP_CREDENTIALS_KEY: ${MCP_CREDENTIALS_KEY:-}
     volumes:
       - ./skills:/app/skills:ro
       - ./web/dist:/app/web_dist:ro

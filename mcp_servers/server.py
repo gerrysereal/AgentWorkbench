@@ -114,6 +114,21 @@ async def _init_pools_and_model() -> None:
                     )
                     """
                 )
+                await conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS mcp_tool_events (
+                        id BIGSERIAL PRIMARY KEY,
+                        actor_id TEXT,
+                        server_id TEXT,
+                        server_name TEXT,
+                        tool_name TEXT,
+                        status TEXT NOT NULL,
+                        duration_ms INT NOT NULL DEFAULT 0,
+                        error TEXT,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
             rag_db_ready = True
         except Exception as e:
             rag_db_ready = False
@@ -147,6 +162,30 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Agent MCP Hub", lifespan=lifespan)
 
 
+async def _log_tool_event(
+    actor_id: str | None,
+    server_name: str | None,
+    tool_name: str,
+    status: str,
+    duration_ms: int,
+) -> None:
+    """Observability best-effort: catat pemanggilan tool MCP ke PostgreSQL."""
+    pool = rag_pool or ro_pool
+    if not pool:
+        return
+    try:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO mcp_tool_events (actor_id, server_name, tool_name, status, duration_ms)
+                VALUES ($1,$2,$3,$4,$5)
+                """,
+                actor_id, server_name, tool_name, status, int(duration_ms),
+            )
+    except Exception:
+        pass
+
+
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     # Fail-closed: bila token internal belum dikonfigurasi, tolak seluruh akses.
@@ -163,9 +202,34 @@ async def auth_middleware(request: Request, call_next):
     role = (request.headers.get("x-role") or "").strip().lower()
     token = _ACTOR_CTX.set(actor)
     role_token = _ROLE_CTX.set(role)
+
+    started = time.perf_counter()
+    tool_name: str | None = None
+    server_name: str | None = None
+    if request.method == "POST" and request.url.path.rstrip("/").endswith("/mcp"):
+        try:
+            raw = await request.body()
+            payload = json.loads(raw) if raw else None
+            messages = payload if isinstance(payload, list) else [payload]
+            for msg in messages:
+                if isinstance(msg, dict) and msg.get("method") == "tools/call":
+                    params = msg.get("params") or {}
+                    tool_name = str(params.get("name") or "") or None
+                    break
+            path = request.url.path.strip("/")
+            server_name = path.split("/")[0] if path else None
+        except Exception:
+            pass
+
+    response = None
     try:
-        return await call_next(request)
+        response = await call_next(request)
+        return response
     finally:
+        if tool_name:
+            duration = int((time.perf_counter() - started) * 1000)
+            ok = response is not None and getattr(response, "status_code", 500) < 400
+            await _log_tool_event(actor or None, server_name, tool_name, "ok" if ok else "error", duration)
         _ROLE_CTX.reset(role_token)
         _ACTOR_CTX.reset(token)
 
