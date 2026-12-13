@@ -1,5 +1,7 @@
 import asyncio
+import csv
 import inspect
+import io
 import json
 import logging
 import os
@@ -16,7 +18,7 @@ import httpx
 import redis.asyncio as aioredis
 import yaml
 from fastapi import Body, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, UsageLimits
@@ -43,6 +45,7 @@ from optimization import (
     prune_history,
 )
 from mcp_registry import MCPRegistry, role_allowed
+from observability import render_prometheus
 from runtime import (
     Step,
     assess_output_quality,
@@ -50,7 +53,7 @@ from runtime import (
     decompose_heuristic,
     should_decompose,
 )
-from rbac import AuthenticatedActor, ROLE_POLICIES, enforce_domain_and_mode
+from rbac import AuthenticatedActor, DEFAULT_ROLE_LIMITS, ROLE_POLICIES, enforce_domain_and_mode
 from tenants import TenantManager
 
 logging.basicConfig(level=logging.INFO)
@@ -1906,6 +1909,194 @@ async def _resolve_extra_servers(actor: AuthenticatedActor, server_ids: list[str
                 detail=f"MCP server '{sid}' tidak tersedia untuk role '{actor.role}'.",
             )
     return await mcp_registry.build_clients(requested, actor.role, actor.user_id)
+
+
+# ---- Observability, Evaluation & Governance (Phase 9) ----
+
+@app.get("/v1/metrics")
+async def metrics(request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    _require_admin(actor)
+    samples: list[tuple[str, dict[str, str], float]] = []
+    if db_pool:
+        async with db_pool.acquire() as conn:
+            usage = await conn.fetchrow(
+                """
+                SELECT COUNT(*) AS req, COALESCE(SUM(input_tokens),0) AS i,
+                       COALESCE(SUM(output_tokens),0) AS o, COALESCE(SUM(total_tokens),0) AS t,
+                       COALESCE(SUM(cost_usd),0) AS c
+                FROM llm_usage_events
+                """
+            )
+            samples.extend([
+                ("agentworkbench_llm_requests_total", {}, float(usage["req"])),
+                ("agentworkbench_llm_tokens_total", {"type": "input"}, float(usage["i"])),
+                ("agentworkbench_llm_tokens_total", {"type": "output"}, float(usage["o"])),
+                ("agentworkbench_llm_tokens_total", {"type": "total"}, float(usage["t"])),
+                ("agentworkbench_llm_cost_usd_total", {}, float(usage["c"])),
+            ])
+            for row in await conn.fetch("SELECT status, COUNT(*) AS n FROM agent_audit_logs GROUP BY status"):
+                samples.append(("agentworkbench_audit_status_total", {"status": row["status"]}, float(row["n"])))
+            for row in await conn.fetch("SELECT state, COUNT(*) AS n FROM agent_runs GROUP BY state"):
+                samples.append(("agentworkbench_runs_state_total", {"state": row["state"]}, float(row["n"])))
+            cache = await conn.fetchrow("SELECT COUNT(*) AS n, COALESCE(SUM(hits),0) AS h FROM semantic_cache")
+            samples.extend([
+                ("agentworkbench_semantic_cache_entries", {}, float(cache["n"])),
+                ("agentworkbench_semantic_cache_hits_total", {}, float(cache["h"])),
+            ])
+            for row in await conn.fetch("SELECT status, COUNT(*) AS n FROM mcp_tool_events GROUP BY status"):
+                samples.append(("agentworkbench_mcp_tool_events_total", {"status": row["status"]}, float(row["n"])))
+    return PlainTextResponse(render_prometheus(samples))
+
+
+@app.get("/v1/admin/overview")
+async def admin_overview(request: Request, hours: int = 24, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    _require_admin(actor)
+    window = max(1, min(int(hours), 720))
+    if not db_pool:
+        return {"window_hours": window, "empty": True}
+    async with db_pool.acquire() as conn:
+        usage = await conn.fetchrow(
+            """
+            SELECT COUNT(*) AS requests, COALESCE(SUM(total_tokens),0) AS tokens,
+                   COALESCE(SUM(cost_usd),0) AS cost
+            FROM llm_usage_events
+            WHERE created_at >= NOW() - make_interval(hours => $1::int)
+            """,
+            window,
+        )
+        cache_hits = await conn.fetchval(
+            "SELECT COUNT(*) FROM agent_audit_logs WHERE status='cache_hit' AND created_at >= NOW() - make_interval(hours => $1::int)",
+            window,
+        )
+        audit = await conn.fetch(
+            "SELECT status, COUNT(*) AS n FROM agent_audit_logs WHERE created_at >= NOW() - make_interval(hours => $1::int) GROUP BY status",
+            window,
+        )
+        runs = await conn.fetch(
+            "SELECT state, COUNT(*) AS n FROM agent_runs WHERE started_at >= NOW() - make_interval(hours => $1::int) GROUP BY state",
+            window,
+        )
+        mcp = await conn.fetch(
+            "SELECT status, COUNT(*) AS n FROM mcp_tool_events WHERE created_at >= NOW() - make_interval(hours => $1::int) GROUP BY status",
+            window,
+        )
+        servers = await conn.fetchrow("SELECT COUNT(*) AS n, COUNT(*) FILTER (WHERE enabled) AS on FROM mcp_servers")
+    return {
+        "window_hours": window,
+        "usage": {"requests": int(usage["requests"]), "tokens": int(usage["tokens"]), "cost_usd": float(usage["cost"])},
+        "cache_hits": int(cache_hits or 0),
+        "audit": {r["status"]: int(r["n"]) for r in audit},
+        "runs": {r["state"]: int(r["n"]) for r in runs},
+        "mcp_events": {r["status"]: int(r["n"]) for r in mcp},
+        "mcp_servers": {"total": int(servers["n"]), "enabled": int(servers["on"])},
+    }
+
+
+@app.get("/v1/admin/audit/export")
+async def audit_export(
+    request: Request,
+    hours: int = 24,
+    limit: int = 2000,
+    format: str = "json",
+    x_api_key: Optional[str] = Header(default=None),
+):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    _require_admin(actor)
+    window = max(1, min(int(hours), 720))
+    cap = max(1, min(int(limit), 10000))
+    if not db_pool:
+        return {"count": 0, "window_hours": window, "rows": []}
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, actor_id, role_used, session_id, domain, execution_path, worker_model_used,
+                   task_preview, status, http_status, error_detail, latency_ms,
+                   worker_input_tokens, worker_output_tokens, total_tokens, tool_calls,
+                   cost_usd, run_id, created_at
+            FROM agent_audit_logs
+            WHERE created_at >= NOW() - make_interval(hours => $1::int)
+            ORDER BY id DESC LIMIT $2
+            """,
+            window, cap,
+        )
+    data: list[dict] = []
+    for row in rows:
+        item = dict(row)
+        if item.get("created_at") is not None:
+            item["created_at"] = item["created_at"].isoformat()
+        data.append(item)
+    if format.lower() == "csv":
+        buffer = io.StringIO()
+        fields = list(data[0].keys()) if data else [
+            "id", "actor_id", "role_used", "session_id", "domain", "execution_path",
+            "worker_model_used", "task_preview", "status", "http_status", "error_detail",
+            "latency_ms", "total_tokens", "cost_usd", "run_id", "created_at",
+        ]
+        writer = csv.DictWriter(buffer, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(data)
+        return PlainTextResponse(buffer.getvalue(), media_type="text/csv")
+    return {"count": len(data), "window_hours": window, "rows": data}
+
+
+@app.post("/v1/admin/audit/prune")
+async def audit_prune(days: int = 30, request: Request = None, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    _require_admin(actor)
+    if days < 1:
+        raise HTTPException(status_code=400, detail="days minimal 1.")
+    if not db_pool:
+        return {"pruned": True, "days": days, "results": {}}
+    targets = {
+        "agent_audit_logs": "created_at",
+        "llm_usage_events": "created_at",
+        "rag_events": "created_at",
+        "mcp_tool_events": "created_at",
+        "agent_runs": "started_at",
+    }
+    results: dict[str, str] = {}
+    async with db_pool.acquire() as conn:
+        for table, column in targets.items():
+            results[table] = await conn.execute(
+                f"DELETE FROM {table} WHERE {column} < NOW() - make_interval(days => $1::int)",
+                int(days),
+            )
+    return {"pruned": True, "days": days, "results": results}
+
+
+@app.get("/v1/admin/policies")
+async def admin_policies(request: Request, x_api_key: Optional[str] = Header(default=None)):
+    actor = await tenant_manager.authenticate(_api_key_from(request, x_api_key))
+    _require_admin(actor)
+    return {
+        "roles": {
+            name: {
+                "domains": sorted(policy.allowed_domains),
+                "modes": sorted(policy.allowed_modes),
+                "can_use_live_mcp": policy.can_use_live_mcp,
+                "can_ingest_rag": policy.can_ingest_rag,
+                "can_view_stats": policy.can_view_stats,
+                "db_meta_only": policy.db_meta_only,
+                "rpm_limit": DEFAULT_ROLE_LIMITS[name][0],
+                "daily_token_budget": DEFAULT_ROLE_LIMITS[name][1],
+            }
+            for name, policy in ROLE_POLICIES.items()
+        },
+        "approval_required_offensive": APPROVAL_REQUIRED_OFFENSIVE,
+        "semantic_cache": {
+            "enabled": SEMANTIC_CACHE_ENABLED,
+            "ttl_sec": SEMANTIC_CACHE_TTL_SEC,
+            "threshold": SEMANTIC_CACHE_THRESHOLD,
+        },
+        "runtime": {
+            "self_check_enabled": SELF_CHECK_ENABLED,
+            "quality_min_score": QUALITY_MIN_SCORE,
+            "max_plan_steps": MAX_PLAN_STEPS,
+            "agent_run_timeout": AGENT_RUN_TIMEOUT,
+        },
+    }
 
 
 @app.get("/v1/sessions")

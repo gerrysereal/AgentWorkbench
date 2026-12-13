@@ -257,6 +257,14 @@ Ekstensi memakai endpoint gateway: `GET /v1/models`, `POST /v1/chat/completions`
 
 ## Riwayat Pengembangan (Changelog)
 
+### v2.15 — Observability, Evaluation & Governance
+
+- **Metrics**: `GET /v1/metrics` (Prometheus text) — LLM requests/tokens/cost, audit status, run states, semantic cache, MCP tool events.
+- **Overview dashboard data**: `GET /v1/admin/overview?hours=` (usage, cache hit, audit, runs, MCP, server count).
+- **Audit governance**: `GET /v1/admin/audit/export?format=json|csv&hours=&limit=` dan `POST /v1/admin/audit/prune?days=` (retensi data).
+- **Policy view**: `GET /v1/admin/policies` (RBAC matrix, approval, cache, runtime limits).
+- **Evaluation harness**: `gateway/eval.py` (golden-set via chat completions, skor lulus/gagal) + unit test observability.
+
 ### v2.14 — MCP Hybrid Integration
 
 - **MCP registry**: tabel `mcp_servers` (builtin + remote `http` + local `stdio`), 8 server builtin di-seed otomatis dari mount mcp-hub.
