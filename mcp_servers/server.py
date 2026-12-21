@@ -28,12 +28,23 @@ except ImportError:
 
 def _make_mcp(name: str) -> FastMCP:
     if TransportSecuritySettings is not None and "transport_security" in inspect.signature(FastMCP.__init__).parameters:
+        extra_hosts = [
+            h.strip() for h in os.getenv("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()
+        ]
+        extra_origins = [
+            o.strip() for o in os.getenv("MCP_ALLOWED_ORIGINS", "").split(",") if o.strip()
+        ]
         return FastMCP(
             name,
             transport_security=TransportSecuritySettings(
                 enable_dns_rebinding_protection=True,
-                allowed_hosts=["127.0.0.1:*", "localhost:*", "mcp-hub:*", "mcp-hub", "agent-mcp-hub:*", "agent-mcp-hub"],
-                allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://mcp-hub:*"],
+                allowed_hosts=[
+                    "127.0.0.1:*", "localhost:*", "mcp-hub:*", "mcp-hub",
+                    "agent-mcp-hub:*", "agent-mcp-hub", *extra_hosts,
+                ],
+                allowed_origins=[
+                    "http://127.0.0.1:*", "http://localhost:*", "http://mcp-hub:*", *extra_origins,
+                ],
             ),
         )
     return FastMCP(name)
