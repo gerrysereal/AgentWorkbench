@@ -41,7 +41,7 @@ os.chmod('/usr/local/bin/nuclei', 0o755)" && \
     /usr/local/bin/nuclei -ut -ud /opt/nuclei-templates -silent || true
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir --default-timeout=120 --retries=5 -r /app/requirements.txt
+RUN pip install --no-cache-dir --default-timeout=120 --retries=5 -r /app/requirements.txt "fastembed>=0.3.6"
 
 COPY . /app
 

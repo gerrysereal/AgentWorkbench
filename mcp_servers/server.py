@@ -48,7 +48,10 @@ def _make_mcp(name: str) -> FastMCP:
             ),
         )
     return FastMCP(name)
-from fastembed import TextEmbedding
+try:
+    from fastembed import TextEmbedding
+except ImportError:
+    TextEmbedding = None  # type: ignore[assignment,misc]
 
 from db_policy import validate_ddl_proposal
 from devsecops import run_full_audit, run_gitleaks, run_sast_patterns, run_trivy
@@ -71,7 +74,7 @@ _ROLE_CTX: ContextVar[str] = ContextVar("mcp_role", default="")
 
 rag_pool: Optional[asyncpg.Pool] = None
 ro_pool: Optional[asyncpg.Pool] = None
-embedder: Optional[TextEmbedding] = None
+embedder: Optional[object] = None
 rag_db_ready = False
 db_ro_ready = False
 
@@ -84,17 +87,24 @@ def _format_dsn(raw: str) -> str:
 
 async def _init_pools_and_model() -> None:
     global rag_pool, ro_pool, embedder, rag_db_ready, db_ro_ready
-    try:
-        def _load_embedder():
-            for name in (EMBEDDING_MODEL_NAME, "intfloat/multilingual-e5-small", "BAAI/bge-small-en-v1.5"):
-                try:
-                    return TextEmbedding(model_name=name)
-                except Exception:
-                    continue
-            return TextEmbedding()
-        embedder = await asyncio.to_thread(_load_embedder)
-    except Exception as e:
-        print(f"Gagal memuat embedding model: {e}")
+    enable_embed = os.getenv("ENABLE_FASTEMBED", "").strip().lower()
+    should_load_embed = (
+        TextEmbedding is not None
+        and enable_embed != "false"
+        and (bool(DATABASE_URL) or enable_embed == "true")
+    )
+    if should_load_embed:
+        try:
+            def _load_embedder():
+                for name in (EMBEDDING_MODEL_NAME, "intfloat/multilingual-e5-small", "BAAI/bge-small-en-v1.5"):
+                    try:
+                        return TextEmbedding(model_name=name)
+                    except Exception:
+                        continue
+                return TextEmbedding()
+            embedder = await asyncio.to_thread(_load_embedder)
+        except Exception as e:
+            print(f"Gagal memuat embedding model: {e}")
 
     if DATABASE_URL:
         try:
@@ -199,6 +209,9 @@ async def _log_tool_event(
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
+    # Public minimal readiness probe for PaaS healthchecks (no sensitive info).
+    if request.method == "GET" and request.url.path in ("/", "/healthz"):
+        return JSONResponse({"status": "ok", "service": "agent-mcp-hub"})
     # Fail-closed: bila token internal belum dikonfigurasi, tolak seluruh akses.
     if not MCP_AUTH_TOKEN:
         return JSONResponse(
