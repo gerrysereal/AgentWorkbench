@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import socket
@@ -23,6 +24,8 @@ from auth_vault import (
     validate_public_url,
 )
 from exec_policy import ExecutionDenied, popen_command
+
+logger = logging.getLogger(__name__)
 
 NUCLEI_TEMPLATES_DIR = os.getenv("NUCLEI_TEMPLATES_DIR", "/opt/nuclei-templates")
 
@@ -391,6 +394,18 @@ async def audit_web_target_async(target_url: str, auth_ref: str = "", owner_id: 
     return redact_secrets("\n".join(lines)[:6800], secret_values)
 
 
+def _probe_error(check: str, exc: Exception) -> str:
+    """Report exception types, not messages that may contain URLs or secrets."""
+    types = []
+    current: BaseException | None = exc
+    while current is not None and len(types) < 4:
+        types.append(type(current).__name__)
+        current = current.__cause__ or current.__context__
+    error_type = " <- ".join(types)
+    logger.warning("MCP endpoint probe failed: check=%s error_type=%s", check, error_type)
+    return f"error ({error_type}; HTTP status unavailable)"
+
+
 async def probe_web_endpoint_async(
     target_url: str,
     method: str = "GET",
@@ -439,7 +454,7 @@ async def probe_web_endpoint_async(
                         f"Auth preview: `{a2_prev}` | Anon preview: `{u2_prev}`"
                     )
             except Exception as e:
-                results.append(f"- **AuthZ Differential Check:** error ({e})")
+                results.append(f"- **AuthZ Differential Check:** {_probe_error('authz', e)}")
 
         if "methods" in wanted:
             try:
@@ -448,10 +463,11 @@ async def probe_web_endpoint_async(
                 trc = await client.request("TRACE", clean_url, headers=anon_headers, follow_redirects=False)
                 results.append(f"- **HTTP Methods:** OPTIONS={opt.status_code} (Allow: `{allow}`), TRACE={trc.status_code}")
             except Exception as e:
-                results.append(f"- **HTTP Methods:** error ({e})")
+                results.append(f"- **HTTP Methods:** {_probe_error('methods', e)}")
 
         if "cors" in wanted:
             cors_hits = []
+            cors_errors = []
             for org in ("https://evil.example.invalid", "null"):
                 try:
                     r = await client.request(clean_method, clean_url, headers={**req_headers, "Origin": org}, follow_redirects=False)
@@ -459,9 +475,13 @@ async def probe_web_endpoint_async(
                     acac = r.headers.get("access-control-allow-credentials")
                     if acao:
                         cors_hits.append(f"Origin={org} => ACAO=`{acao}` ACAC=`{acac}`")
-                except Exception:
-                    pass
-            results.append(f"- **CORS Probe:** {'; '.join(cors_hits) if cors_hits else 'tidak ada header ACAO pada Origin asing'}")
+                except Exception as e:
+                    cors_errors.append(_probe_error("cors", e))
+            if cors_errors:
+                observed = "; ".join(cors_hits) if cors_hits else "tidak ada hit teramati"
+                results.append(f"- **CORS Probe:** incomplete ({len(cors_errors)} request gagal): {observed}; {'; '.join(cors_errors)}")
+            else:
+                results.append(f"- **CORS Probe:** {'; '.join(cors_hits) if cors_hits else 'tidak ada header ACAO pada Origin asing'}")
 
         if "headers" in wanted:
             try:
@@ -470,10 +490,10 @@ async def probe_web_endpoint_async(
                 cache_ctrl = r.headers.get("cache-control", "none")
                 vary = r.headers.get("vary", "none")
                 results.append(
-                    f"- **Header/Cache Probe:** X-Forwarded-Host reflected={'YA' if reflected_host else 'tidak'}, Cache-Control=`{cache_ctrl}`, Vary=`{vary}`"
+                    f"- **Header/Cache Probe:** HTTP status={r.status_code}, X-Forwarded-Host reflected={'YA' if reflected_host else 'tidak'}, Cache-Control=`{cache_ctrl}`, Vary=`{vary}`"
                 )
             except Exception as e:
-                results.append(f"- **Header/Cache Probe:** error ({e})")
+                results.append(f"- **Header/Cache Probe:** {_probe_error('headers', e)}")
 
         if "reflection" in wanted:
             canary = "qaprb83x"
@@ -498,7 +518,7 @@ async def probe_web_endpoint_async(
                     f"error_disclosure={err_hits if err_hits else 'tidak ada'}"
                 )
             except Exception as e:
-                results.append(f"- **Input Reflection & Error Probe:** error ({e})")
+                results.append(f"- **Input Reflection & Error Probe:** {_probe_error('reflection', e)}")
 
     return redact_secrets("\n".join(results)[:3400], secret_values)
 
